@@ -9,7 +9,8 @@
 # Two build products:
 #   libhttpd.a    the embedded HTTP/1.1 + WebSocket server (httpd.c) - no
 #                 external dependencies, so nothing new enters the rootfs
-#   pdp11-hostd   the daemon, which links it
+#   pdp11-hostd   the daemon, which links it, plus xu_deuna.o (the software
+#                 DEUNA - see xu_deuna.c)
 #
 # www_data.h is generated from www/ by mkwww.sh, so the front panel travels
 # inside the binary: scripts/deploy_pdp11_hostd.sh installs the daemon by
@@ -39,14 +40,21 @@ httpd.o: httpd.c httpd.h
 $(LIB): httpd.o
 	$(AR) rcs $@ $^
 
-$(PROG): pdp11-hostd.c www_data.h httpd.h $(LIB)
-	$(CC) $(CFLAGS) $(LDFLAGS) -pthread -o $@ pdp11-hostd.c $(LIB)
+# The software DEUNA (port commands, descriptor rings, tap I/O). Its own
+# translation unit rather than more of pdp11-hostd.c: it is a self-contained
+# device implementation with one small interface, and keeping it separate is
+# what makes it diffable against SIMH's pdp11_xu.c, which it derives from.
+xu_deuna.o: xu_deuna.c xu_deuna.h
+	$(CC) $(CFLAGS) -pthread -c -o $@ $<
+
+$(PROG): pdp11-hostd.c www_data.h httpd.h xu_deuna.h xu_deuna.o $(LIB)
+	$(CC) $(CFLAGS) $(LDFLAGS) -pthread -o $@ pdp11-hostd.c xu_deuna.o $(LIB)
 
 install: $(PROG)
 	install -d $(DESTDIR)$(bindir)
 	install -m 0755 $(PROG) $(DESTDIR)$(bindir)/$(PROG)
 
 clean:
-	rm -f $(PROG) $(LIB) httpd.o www_data.h
+	rm -f $(PROG) $(LIB) httpd.o xu_deuna.o www_data.h
 
 .PHONY: all install clean

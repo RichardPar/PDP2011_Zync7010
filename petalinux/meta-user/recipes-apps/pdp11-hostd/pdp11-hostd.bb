@@ -14,10 +14,16 @@ counters, live over a WebSocket, with mount/unmount controls per drive. The \
 page is built into the binary (see mkwww.sh) so deploying the daemon is \
 still a single file copy; libhttpd (httpd.c) serves it with no new runtime \
 dependency."
+# xu_deuna.c's DEUNA port/ring logic derives from SIMH's pdp11_xu.c
+# (open-simh), MIT-style, copyright David T. Hittner and Robert M
+# Supnik - notice retained in full at the top of that file.
+# Everything else here is this project's own.
 LICENSE = "CLOSED"
 
 SRC_URI = "file://Makefile \
            file://pdp11-hostd.c \
+           file://xu_deuna.c \
+           file://xu_deuna.h \
            file://httpd.c \
            file://httpd.h \
            file://mkwww.sh \

@@ -1,33 +1,32 @@
 /*
- * pdp11-hostd - serve every PS-facing PDP-11 device bridge from one process:
- * the RL and RH/RP06 disks (sddisk.vhd, image files on the PS) and the XU
- * (DEUNA) network bridge (xuaxi.vhd, a "virtual ESP32" - see
- * docs/xu-networking-plan.md). All three now share one AXI-Lite expansion
- * bus in the FPGA fabric (vivado/scripts/02_create_bd.tcl); this merge
- * makes the PS side match: one daemon, one binary, one init service,
- * instead of the earlier pdp11-diskd (disks only) + pdp11-espd (network
- * only) pair.
+ * pdp11-hostd - serve every PS-facing PDP-11 device from one process: the RL
+ * and RH/RP06 disks (sddisk.vhd, image files on the PS) and the XU (DEUNA)
+ * network port. All of them share one AXI-Lite expansion bus in the FPGA
+ * fabric (vivado/scripts/02_create_bd.tcl); this merge makes the PS side
+ * match: one daemon, one binary, one init service, instead of the earlier
+ * pdp11-diskd (disks only) + pdp11-espd (network only) pair.
  *
- * Two independent kinds of served device, each generalized over its own
- * struct + serving thread - not squeezed into one shape, since they share
- * nothing but the find_uio()/arm-then-block-on-UIO-read idiom:
+ * Two independent kinds of served device, sharing nothing but the
+ * find_uio()/arm-then-block-on-UIO-read idiom:
  *
  *   DISKS (bus_t, serve_bus()) - RL11 (RL01/RL02), up to 4 units (DL0..3),
  *   and RH11/RP06 (one unit, DB0). Register map: [0x000..0x3FC] sector
  *   buffer, [0x800] STATUS, [0x804] BLOCK, [0x808] DONE. Unchanged from
  *   pdp11-diskd.c - see that history in memory [[rp06-axi-bridge-diskd]].
  *
- *   NETWORK (net_t, serve_net()) - the XU bridge, one instance. Register
- *   map: [0x0000..0x0C7F] buffer window (write->rx_buf, read->tx_buf),
- *   [0x1000] STATUS, [0x1004] LEN, [0x1008] DONE. Unchanged from
- *   pdp11-espd.c - see docs/xu-networking-plan.md for the full wire-format
- *   writeup (this file keeps that comment trimmed to just what's needed
- *   here).
+ *   NETWORK - a complete software DEUNA, in xu_deuna.c. The PL (xusoft.vhd)
+ *   carries only the guest-facing PCSR0-3 port registers and the BR5
+ *   interrupt; the port commands, descriptor rings and address filter all
+ *   run here, against the guest's own memory, which is PS DDR and therefore
+ *   mmap-able. That replaces the previous design (xuaxi.vhd plus an embedded
+ *   PDP-11 running DEUNA microcode, with this daemon impersonating an ESP32
+ *   on the far end of its byte shuttle) - see xu_deuna.c's header for what
+ *   that cost and why it went.
  *
  * Each served device is independently optional at runtime: RL is required
- * (fatal if its UIO device isn't found), RH and network are both "disabled
- * this run" if their UIO devices aren't present - e.g. a bitstream built
- * with have_xu_net=0 (see zynq_top.vhd) still serves disks normally.
+ * (fatal if its UIO device isn't found), RH and the network port are both
+ * "disabled this run" if their UIO devices aren't present - e.g. a bitstream
+ * built with have_xu_soft=0 (see zynq_top.vhd) still serves disks normally.
  *
  * Usage: pdp11-hostd [-v] [-s] [-r] [-d] [-p <port>] [-D <imgdir>]
  *                    [-c <configfile>] [-R <rh0-image>] [-i <tap-ifname>]
@@ -35,7 +34,7 @@
  *   positional image files map to RL DL0, DL1, ... in order (initial seed
  *                only - see persistent config below)
  *   -R <img>     initial image for the RH0 (RP06/DB0) drive (seed only)
- *   -i <ifname>  tap device name for the network bridge (default tap0)
+ *   -i <ifname>  tap device name for the network port (default tap0)
  *   -v           log every disk block request with a hex dump of the
  *                first words, and every network TX/RX with byte counts
  *   -p <port>    REST API port (default 8080, 0 disables) - swap disk
@@ -82,6 +81,7 @@
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <linux/if.h>
@@ -89,6 +89,7 @@
 
 #include "httpd.h"
 #include "www_data.h"
+#include "xu_deuna.h"
 
 #define RESET_PHYS   0x41200000UL    /* axi_gpio_reset: PDP-11-only reset GPIO */
 #define DISK_MAP_SIZE 0x1000
@@ -101,29 +102,6 @@
 #define MAX_UNITS    4                /* RL: DL0..DL3. RH uses only unit 0 */
 #define MAX_BUF_WORDS 256             /* largest sector buffer of any bus (RH) */
 
-/* network: must cover the register block at 0x1000-0x1008, not just the
- * buffer window below it (0x0000-0x0C7F) - a bare 0x1000 would map bytes
- * [0, 0x1000) only, one byte short of NET_REG_STATUS itself. */
-#define NET_MAP_SIZE    0x2000
-#define NET_REG_STATUS    (0x1000/4)
-#define NET_REG_LEN       (0x1004/4)
-#define NET_REG_DONE      (0x1008/4)
-#define NET_REG_HEARTBEAT (0x100c/4)   /* free-running, xu0 clk domain - see xuaxi.vhd */
-#define NET_REG_DEBUG1    (0x1010/4)   /* bit0-2 = DMA FSM state, bit3 = srdy */
-#define NET_REG_RUNSTATS  (0x1014/4)   /* [15:0]=run_start_count [31:16]=run_done_count */
-#define NET_REG_DEBUG2    (0x1018/4)   /* [15:0]=PCSR0 [19:16]=PCSR1 state [20]=outer npr [21]=outer npg
-                                        * [22]=xubm npr [23]=xubm npg [24]=cpu0 npr [25]=cpu0 npg */
-#define NET_REG_DEBUG3    (0x101c/4)   /* [15:0]=ifetch_count [31:16]=xubm_run_count */
-
-/* how long HEARTBEAT can go unchanged before we call xu0 wedged, not idle */
-#define NET_HEARTBEAT_STALE_MS 5000
-#define NET_BUF_WORDS_MAX 800          /* must match xuaxi.vhd's buf_words */
-#define NET_PHYS_BASE   0x43020000UL
-#define NET_UIO_NAME    "pdp11net"
-
-#define HDRLEN         12
-#define MAXPAY         1518
-#define MINRECVFRAME   128            /* app_spitask.c's own minimum, ported verbatim */
 
 static int verbose = 0;
 static int swap = 0;              /* -s: byte-swap each disk word (default off = correct order) */
@@ -207,121 +185,11 @@ static bus_t g_rh = {
 static bus_t *g_buses[2] = { &g_rl, &g_rh };
 #define NBUSES 2
 
-/* The XU (DEUNA) network bridge - one instance, no image file, a
- * completely different register map/wire protocol from the disks above
- * (see the file header) so it gets its own struct rather than being
- * shoehorned into bus_t. */
-typedef struct {
-   const char *uio_name;
-   uint32_t    phys_base;
-   const char *ifname;             /* tap device name, -i to override */
-
-   volatile uint32_t *regs;
-   int uiofd;
-   int tapfd;
-   int present;
-
-   /* heartbeat tracking, written only by heartbeat_thread() */
-   uint32_t heartbeat_last;
-   uint64_t heartbeat_last_change_ms;
-   int      heartbeat_alive;
-
-   /*
-    * Whether the GUEST is actually driving the device, which is a different
-    * question from whether xu0 is alive. HEARTBEAT free-runs in xu0's clock
-    * domain whenever the fabric is powered, so it says nothing about the
-    * PDP-11 side; RUNSTATS' start counter only advances when the microcode
-    * runs a DMA cycle for a driver. Tracked here so the panel can tell
-    * "no driver has ever touched this" from "driver present but quiet".
-    */
-   uint32_t run_start_last;
-   uint64_t run_last_change_ms;     /* 0 = never seen it move */
-} net_t;
-
-static net_t g_net = {
-   .uio_name = NET_UIO_NAME, .phys_base = NET_PHYS_BASE, .ifname = "tap0",
-   .uiofd = -1, .tapfd = -1,
-};
-
-/* Used by the RX filter further down, but reported by build_status_json()
- * which sits above it, so they are defined here.
- *
- * guest_ip: the guest's own IPv4 address, learned by snooping what it
- * transmits (it is configured inside the guest with ifconfig, so we are
- * never told it). Big-endian exactly as it appears on the wire; 0 = not
- * yet known. Written only by serve_net's thread, read only by rx_thread;
- * a 32-bit aligned load/store is atomic on this target, and the worst case
- * of a stale read is one extra frame accepted or dropped. */
-static volatile uint32_t guest_ip = 0;
-
-/* RX filter/queue stats, for judging whether the guest is being buried in
- * noise and whether we are ever having to drop on our own side. */
-static volatile unsigned long rx_acc_unicast, rx_acc_bcast, rx_acc_mcast,
-                              rx_drop_bcast, rx_drop_other, rx_drop_qfull;
-
-/* -F: hand the guest EVERY frame off tap0, bypassing the address filter.
- * Purely a diagnostic - it answers "is the filter what is stopping this
- * traffic?" without a rebuild. Note what it costs: tap0 is a bridge member,
- * so the guest then gets the LAN's full broadcast/multicast racket, and its
- * handful of receive descriptors are exactly what that starves (measured
- * here: an ARP flood at ~2/s was enough to make DECnet adjacencies flap).
- * rx_acc_promisc counts the frames that ONLY got through because of this,
- * so the normal drop counters still say what the filter would have done. */
-static int rx_filter_off = 0;
-static volatile unsigned long rx_acc_promisc;
-
-/* TX queue stats (defined here for build_status_json above the queue). */
-static volatile unsigned long tx_enq, tx_written, tx_drop_qfull;
-
-/* Byte counts and last-activity timestamps - the panel's XMIT/RECV lamps and
- * rate meters need "how much, how recently", which the frame counters above
- * don't carry. Same relaxed-atomicity argument as guest_ip: worst case is one
- * stale sample in a display refreshed 10x a second. */
-static volatile unsigned long long net_tx_bytes, net_rx_bytes;
-static volatile unsigned long      net_rx_deliv;    /* frames handed to the guest */
-static volatile uint64_t           net_last_tx_ms, net_last_rx_ms;
-
-/* The station address xu.vhd's embedded microcode (xubw.mac) latches from
- * the first rx_buf header it ever sees (dbia/dlaa start zeroed in ROM, see
- * the "tst dbia" bootstrap around xubw.mac line 125) and the guest driver
- * then adopts via its own FC_RDPHYAD probe. 08-00-2b is DEC's real
- * registered IEEE OUI - a fitting, non-colliding choice for a virtual
- * DEUNA, and the same convention the earlier from-scratch attempt used
- * (see memory [[xu-ethernet-bridge]]) before pdp11-espd.
- *
- * NOT const: this is the default the guest starts life with, not a fixed
- * property of the interface. A real DEUNA's address is rewritten by the
- * host with FC_WRTPHYAD, and DECnet *always* does so - Phase IV derives
- * the station address from the node number as AA-00-04-00-<lo>-<hi> and
- * every peer then addresses the node there. We have no path back from the
- * guest's FC_WRTPHYAD (xubw.mac only ever reads the address out of the
- * rx_buf header), so instead learn_station_mac() below picks the new
- * address off the source field of what the guest transmits. Without that,
- * DECnet traffic leaves fine but every reply comes back to an address the
- * RX filter has never heard of. Same relaxed-atomicity argument as
- * guest_ip - the writer is serve_net's thread, the readers are rx_thread
- * and the HTTP thread, and the worst case of catching a half-updated copy
- * is one frame filtered against the wrong address. */
-static uint8_t xu_mac[6] = { 0x08, 0x00, 0x2b, 0x11, 0x22, 0x33 };
-
-/* The guest's DECnet Phase IV address, AA-00-04-00-<lo>-<hi>, or all-zero
- * until we have seen it claim one. Real hardware would BE this address:
- * DECnet rewrites the station address with FC_WRTPHYAD, and every peer then
- * addresses the node there rather than at its ROM address. Our guest's
- * driver cannot (xu.vhd has no path for it - observed on the wire: RSX node
- * 1.19 keeps transmitting from the 08-00-2b address we handed it, while its
- * hellos advertise 1.19 and the router therefore replies to
- * aa:00:04:00:13:04). So rather than change the station address underneath a
- * running driver - the microcode latches it out of the rx_buf header, and
- * the IP stack is using it - we simply accept BOTH: the ROM address and the
- * DECnet one. A DEUNA programmed by DECnet ends up receiving on exactly this
- * address, so nothing reaches the guest that would not have on real iron. */
-static uint8_t dec_mac[6];
-
-/* Set when the guest's own hello says it is a level-1 router (FLAGS 0x0b)
- * rather than an endnode (0x0d). Decides whether the all-routers multicast
- * is any of its business - see rx_addressed_to_us(). */
-static int dec_is_router;
+/* The XU network port lives in xu_deuna.c now: the PL side carries only the
+ * PCSR registers, and the ring walking / filtering / tap I/O it used to take
+ * a whole embedded PDP-11 and a "virtual ESP32" wire protocol to do is
+ * ordinary C against the guest's own memory. See that file's header. */
+static const char *xu_ifname = "tap0";       /* -i: tap device for the port  */
 
 static const char *img_dir = "/srv/pdp11";   /* GET /images lists *.img here    */
 static int    http_port = 8080;          /* HTTP/WS port; -p N, -p 0 disables   */
@@ -330,7 +198,7 @@ static const char *www_dir = NULL;       /* -W dir: serve the UI from disk      
 static httpd_t *g_httpd = NULL;
 
 /* monotonic ms since boot */
-static uint64_t now_ms(void)
+uint64_t now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -340,7 +208,7 @@ static uint64_t now_ms(void)
 static uint64_t start_ms;
 
 /* log a line with timestamp and monotonic offset */
-static void log_msg(const char *fmt, ...)
+void log_msg(const char *fmt, ...)
 {
     struct timespec ts;
     va_list ap;
@@ -358,7 +226,16 @@ static void log_msg(const char *fmt, ...)
     fflush(logfp);
 }
 
-static void on_term(int sig) { (void)sig; g_stop = 1; }
+/* The disk threads notice g_stop on their own next pass; the XU port thread
+ * parks in poll() with no timeout, so xu_stop() pokes its eventfd to wake it.
+ * Both are async-signal-safe (a flag store and a single 8-byte write(2)),
+ * which is the constraint that shapes this. */
+static void on_term(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+    xu_stop();
+}
 
 /* pulse the PDP-11-only reset GPIO (axi_gpio_reset) via /dev/mem: 1 then 0.
  * Used at startup so a cold boot re-runs the PDP-11 boot ROM with this daemon
@@ -417,7 +294,7 @@ static int read_sysfs(const char *path, char *buf, size_t n)
 }
 
 /* find /dev/uioN by map0 physical address (primary match), falling back to name */
-static int find_uio(uint32_t phys, const char *name, char *devpath, size_t n)
+int find_uio(uint32_t phys, const char *name, char *devpath, size_t n)
 {
     DIR *d = opendir("/sys/class/uio");
     struct dirent *e;
@@ -481,36 +358,6 @@ static int setup_bus(bus_t *b)
     log_msg("%s: initial STATUS = 0x%08x BLOCK = 0x%08x", b->name,
             b->regs[REG_STATUS], b->regs[REG_BLOCK]);
     b->present = 1;
-    return 0;
-}
-
-/* open + mmap the network bridge's UIO device. 0 = ok, -1 = not
- * found/failed (non-fatal - a bitstream built with have_xu_net=0 has no
- * network bridge at all, so the daemon just serves disks). */
-static int setup_net(net_t *n)
-{
-    char uiodev[64];
-    if (find_uio(n->phys_base, n->uio_name, uiodev, sizeof(uiodev)) < 0) {
-        log_msg("NET: no UIO device found (phys 0x%x) - disabled this run",
-                (unsigned)n->phys_base);
-        return -1;
-    }
-    log_msg("NET: using %s", uiodev);
-    n->uiofd = open(uiodev, O_RDWR);
-    if (n->uiofd < 0) {
-        log_msg("NET: open %s: %s", uiodev, strerror(errno));
-        return -1;
-    }
-    n->regs = mmap(NULL, NET_MAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, n->uiofd, 0);
-    if (n->regs == MAP_FAILED) {
-        log_msg("NET: mmap: %s", strerror(errno));
-        close(n->uiofd);
-        n->uiofd = -1;
-        return -1;
-    }
-    log_msg("NET: mapped %d bytes at %p (phys 0x%x)", NET_MAP_SIZE,
-            (void*)n->regs, (unsigned)n->phys_base);
-    n->present = 1;
     return 0;
 }
 
@@ -734,53 +581,14 @@ static void build_status_json(char *b, size_t n)
     }
     pthread_mutex_unlock(&img_lock);
     {
-        uint32_t debug1 = 0, runstats = 0, debug2 = 0, debug3 = 0;
-        if (g_net.present && g_net.regs) {
-            debug1 = g_net.regs[NET_REG_DEBUG1];
-            runstats = g_net.regs[NET_REG_RUNSTATS];
-            debug2 = g_net.regs[NET_REG_DEBUG2];
-            debug3 = g_net.regs[NET_REG_DEBUG3];
-        }
-        o += snprintf(b + o, n - o,
-            ",\"NET\":{\"present\":%s,\"tap\":\"%s\",\"heartbeat\":%u,"
-            "\"heartbeat_alive\":%s,\"heartbeat_age_ms\":%llu,"
-            "\"dma_state\":%u,\"dma_srdy\":%s,"
-            "\"run_start_count\":%u,\"run_done_count\":%u,"
-            "\"pcsr0\":%u,\"pcsr1_state\":%u,"
-            "\"outer_npr\":%s,\"outer_npg\":%s,"
-            "\"xubm_npr\":%s,\"xubm_npg\":%s,"
-            "\"cpu_npr\":%s,\"cpu_npg\":%s,"
-            "\"ifetch_count\":%u,\"xubm_run_count\":%u,"
-            "\"guest_ip\":\"%u.%u.%u.%u\","
-            "\"dec_mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
-            "\"rx_filter\":\"%s\",\"rx_acc_promisc\":%lu,"
-            "\"rx_acc_unicast\":%lu,\"rx_acc_bcast\":%lu,"
-            "\"rx_acc_mcast\":%lu,"
-            "\"rx_drop_bcast\":%lu,\"rx_drop_other\":%lu,"
-            "\"rx_drop_qfull\":%lu,"
-            "\"tx_enq\":%lu,\"tx_written\":%lu,\"tx_drop_qfull\":%lu}",
-            g_net.present ? "true" : "false", g_net.ifname, g_net.heartbeat_last,
-            g_net.heartbeat_alive ? "true" : "false",
-            (unsigned long long)(g_net.heartbeat_last_change_ms ?
-                now_ms() - g_net.heartbeat_last_change_ms : 0),
-            debug1 & 0x7, (debug1 & 0x8) ? "true" : "false",
-            runstats & 0xffff, (runstats >> 16) & 0xffff,
-            debug2 & 0xffff, (debug2 >> 16) & 0xf,
-            (debug2 & 0x100000) ? "true" : "false",
-            (debug2 & 0x200000) ? "true" : "false",
-            (debug2 & 0x400000) ? "true" : "false",
-            (debug2 & 0x800000) ? "true" : "false",
-            (debug2 & 0x1000000) ? "true" : "false",
-            (debug2 & 0x2000000) ? "true" : "false",
-            debug3 & 0xffff, (debug3 >> 16) & 0xffff,
-            (guest_ip >> 24) & 0xff, (guest_ip >> 16) & 0xff,
-            (guest_ip >> 8) & 0xff, guest_ip & 0xff,
-            dec_mac[0], dec_mac[1], dec_mac[2],
-            dec_mac[3], dec_mac[4], dec_mac[5],
-            rx_filter_off ? "off" : "on", rx_acc_promisc,
-            rx_acc_unicast, rx_acc_bcast, rx_acc_mcast,
-            rx_drop_bcast, rx_drop_other,
-            rx_drop_qfull, tx_enq, tx_written, tx_drop_qfull);
+        /* The XU port reports itself - the old block here decoded xuaxi.vhd's
+         * DMA-engine diagnostics (FSM state, srdy, run counters, the embedded
+         * cpu0's instruction-fetch count), none of which exist any more: there
+         * is no DMA engine and no embedded CPU. What matters now is ring
+         * state and the back-pressure counters. */
+        char netbuf[2048];   /* the object is long; truncation would emit malformed JSON */
+        xu_status_json(netbuf, sizeof(netbuf));
+        o += snprintf(b + o, n - o, ",\"NET\":{%s}", netbuf);
     }
     snprintf(b + o, n - o, "}\n");
 }
@@ -1033,38 +841,35 @@ static void build_panel_json(char *b, size_t n)
     pthread_mutex_unlock(&img_lock);
 
     {
-        uint32_t debug1 = 0, runstats = 0, debug2 = 0, debug3 = 0;
-        if (g_net.present && g_net.regs) {
-            debug1   = g_net.regs[NET_REG_DEBUG1];
-            runstats = g_net.regs[NET_REG_RUNSTATS];
-            debug2   = g_net.regs[NET_REG_DEBUG2];
-            debug3   = g_net.regs[NET_REG_DEBUG3];
-        }
+        /* The RUN lamp now follows the port's own PCSR1 state, which says
+         * directly what the panel was previously inferring from xuaxi's
+         * run_start_count moving: state 3 (RUNNING) means the guest's driver
+         * has issued START and the rings are live. The old heuristic could
+         * not distinguish "fabric powered" from "driver running" and famously
+         * sat lit while the receive ring overflowed - see the driverState()
+         * comment in www/panel.js. */
+        uint32_t ip = xu_guest_ip;
         PJ(
             "],\"net\":{\"present\":%s,\"if\":\"%s\","
             "\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ip\":\"%u.%u.%u.%u\","
-            "\"hb\":%u,\"hb_alive\":%s,\"hb_age_ms\":%lld,"
-            "\"dma_state\":%u,\"run_start\":%u,\"run_done\":%u,"
-            "\"run_idle_ms\":%lld,"
-            "\"pcsr0\":%u,\"ifetch\":%u,"
+            "\"hb_alive\":%s,\"hb_age_ms\":%lld,"
+            "\"state\":%d,\"rings\":%s,\"rxq\":%d,"
             "\"tx_frames\":%lu,\"tx_bytes\":%llu,\"tx_pps\":%.1f,\"tx_idle_ms\":%lld,"
             "\"rx_frames\":%lu,\"rx_bytes\":%llu,\"rx_pps\":%.1f,\"rx_idle_ms\":%lld,"
-            "\"rx_mcast\":%lu,"
-            "\"drops\":{\"bcast\":%lu,\"other\":%lu,\"rxq\":%lu,\"txq\":%lu}}",
-            g_net.present ? "true" : "false", g_net.ifname,
+            "\"stall\":%lu,"
+            "\"drops\":{\"rxq\":%lu,\"tx\":%lu}}",
+            xu_present() ? "true" : "false", xu_tapname(),
             xu_mac[0], xu_mac[1], xu_mac[2], xu_mac[3], xu_mac[4], xu_mac[5],
-            (guest_ip >> 24) & 0xff, (guest_ip >> 16) & 0xff,
-            (guest_ip >> 8) & 0xff, guest_ip & 0xff,
-            g_net.heartbeat_last, g_net.heartbeat_alive ? "true" : "false",
-            age_ms(g_net.heartbeat_last_change_ms),
-            debug1 & 0x7, runstats & 0xffff, (runstats >> 16) & 0xffff,
-            age_ms(g_net.run_last_change_ms),
-            debug2 & 0xffff, debug3 & 0xffff,
-            tx_written, (unsigned long long)net_tx_bytes, g_tx_pps,
-            age_ms(net_last_tx_ms),
-            net_rx_deliv, (unsigned long long)net_rx_bytes, g_rx_pps,
-            age_ms(net_last_rx_ms), rx_acc_mcast,
-            rx_drop_bcast, rx_drop_other, rx_drop_qfull, tx_drop_qfull);
+            (ip >> 24) & 0xff, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff,
+            xu_heartbeat_alive() ? "true" : "false",
+            age_ms(xu_heartbeat_change_ms()),
+            xu_port_state(), xu_rings_ready() ? "true" : "false", xu_rxq_count(),
+            xu_tx_frames, (unsigned long long)xu_tx_bytes, g_tx_pps,
+            age_ms(xu_last_tx_ms),
+            xu_rx_frames, (unsigned long long)xu_rx_bytes, g_rx_pps,
+            age_ms(xu_last_rx_ms),
+            xu_rxq_stall,
+            xu_rxq_drop, xu_tx_drop);
     }
 
     /* tu58fs's own status object, passed through untouched - see the TU58
@@ -1431,10 +1236,10 @@ static void *panel_thread(void *arg)
 
         if (t - last_rate_ms >= 1000) {
             double dt = (double)(t - last_rate_ms) / 1000.0;
-            g_tx_pps = (double)(tx_written - last_tx) / dt;
-            g_rx_pps = (double)(net_rx_deliv - last_rx) / dt;
-            last_tx = tx_written;
-            last_rx = net_rx_deliv;
+            g_tx_pps = (double)(xu_tx_frames - last_tx) / dt;
+            g_rx_pps = (double)(xu_rx_frames - last_rx) / dt;
+            last_tx = xu_tx_frames;
+            last_rx = xu_rx_frames;
             last_rate_ms = t;
         }
 
@@ -1727,705 +1532,6 @@ static void *serve_bus(void *arg)
     return NULL;
 }
 
-/* ------------------------------------------------------------------ *
- * Network bridge - tap device/bridge setup, receive queue + thread, wire
- * framing, and the serving loop. Ported verbatim from pdp11-espd.c; see
- * docs/xu-networking-plan.md for the full protocol writeup.
- * ------------------------------------------------------------------ */
-
-/* CRC32 (standard poly 0xEDB88320), ported verbatim from the real ESP32
- * firmware's app_spitask.c - xubw.mac never actually validates it, this is
- * purely for wire-format fidelity (see the header comment in
- * docs/xu-networking-plan.md). */
-static uint32_t crc32(const uint8_t *s, size_t n)
-{
-    uint32_t crc = 0xFFFFFFFF;
-    size_t i, j;
-    for (i = 0; i < n; i++) {
-        uint32_t b;
-        uint8_t ch = s[i];
-        for (j = 0; j < 8; j++) {
-            b = (ch ^ crc) & 1;
-            crc >>= 1;
-            if (b) crc ^= 0xEDB88320;
-            ch >>= 1;
-        }
-    }
-    return ~crc;
-}
-
-static int open_tap(const char *ifname)
-{
-    int fd = open("/dev/net/tun", O_RDWR);
-    struct ifreq ifr;
-
-    if (fd < 0) {
-        log_msg("NET: open /dev/net/tun failed: %s", strerror(errno));
-        return -1;
-    }
-
-    memset(&ifr, 0, sizeof(ifr));
-    ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
-    strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
-
-    if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-        log_msg("NET: TUNSETIFF %s failed: %s", ifname, strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    /* Without this, every system() call below (setup_bridge()'s udhcpc/
-     * brctl/ip invocations) forks+execs a child that INHERITS this fd,
-     * since it isn't marked close-on-exec. udhcpc's "-b" backgrounds
-     * itself into a long-running process, so that child ends up
-     * permanently holding tap0 open - confirmed on real hardware: a
-     * restarted daemon's own open_tap() then fails with "Device or
-     * resource busy" against a tap0 that's still alive only because a
-     * leaked udhcpc child (not any pdp11-hostd process) still references
-     * it. */
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
-        log_msg("NET: warning: fcntl(FD_CLOEXEC) on tap fd failed: %s", strerror(errno));
-
-    /* Non-blocking: rx_thread poll()s and then drains until EAGAIN, and
-     * tx_thread must never park inside write() holding up queued frames.
-     * Neither of them is on the critical path of serve_net(), which is what
-     * actually has to answer the core's interrupt promptly. */
-    if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) < 0)
-        log_msg("NET: warning: fcntl(O_NONBLOCK) on tap fd failed: %s", strerror(errno));
-
-    log_msg("NET: opened tap device %s (fd %d, non-blocking)", ifname, fd);
-    return fd;
-}
-
-/* Best-effort: bring tap0 up and join it to br0 alongside eth0. Logged, not
- * fatal, if any step fails - a re-run after the bridge already exists
- * should be a harmless no-op. */
-static void setup_bridge(const char *ifname)
-{
-    char cmd[256];
-
-    snprintf(cmd, sizeof(cmd), "ip link set %s up", ifname);
-    system(cmd);
-
-    if (system("brctl show br0 >/dev/null 2>&1") != 0) {
-        /* Moving eth0 into the bridge drops whatever DHCP lease the
-         * system's own boot-time network scripts already obtained on it
-         * (br0, not eth0, is the interface that should carry the IP from
-         * here on) - re-acquire one explicitly on br0, or the board goes
-         * silently unreachable over IPv4 the moment this daemon starts at
-         * boot. See memory [[xu-ethernet-bridge]]. */
-        log_msg("NET: creating br0 and moving eth0 into it");
-        system("pkill -f 'udhcpc.*-i eth0' 2>/dev/null");
-        /* killing the udhcpc client does NOT remove the address it already
-         * assigned to eth0 - without this flush, eth0 keeps its old IP
-         * forever alongside br0's new one, two local interfaces answering
-         * for the same address, which reliably breaks return-path routing
-         * for anyone talking to the board (confirmed on real hardware:
-         * intermittent/one-way SSH once both interfaces held the same
-         * address). */
-        system("ip addr flush dev eth0");
-        system("brctl addbr br0");
-        system("ip link set eth0 down");
-        system("brctl addif br0 eth0");
-        system("ip link set eth0 up");
-        system("ip link set br0 up");
-        system("udhcpc -i br0 -b >/dev/null 2>&1");
-        log_msg("NET: requested a fresh DHCP lease on br0");
-    } else {
-        log_msg("NET: br0 already exists - not rebuilding");
-    }
-
-    snprintf(cmd, sizeof(cmd), "brctl addif br0 %s 2>/dev/null", ifname);
-    system(cmd);
-}
-
-/* RX queue - frames read off tap0 by a dedicated thread (mirrors the real
- * ESP32 firmware's own architecture: a WiFi-driver receive callback fills
- * a FreeRTOS queue, decoupled from the SPI-transaction cadence that drains
- * it). A small fixed ring buffer is enough; PDMD-driven "runs" happen far
- * faster than real LAN traffic arrives. */
-#define RXQ_DEPTH 20
-
-typedef struct {
-    uint8_t buf[MAXPAY];
-    int     len;
-} rxframe_t;
-
-static rxframe_t rxq[RXQ_DEPTH];
-static int rxq_head = 0, rxq_tail = 0, rxq_count = 0;
-static pthread_mutex_t rxq_lock = PTHREAD_MUTEX_INITIALIZER;
-
-/* Do the address filtering a real DEUNA does in hardware - and the exact
- * scope validated in the earlier from-scratch attempt (see memory
- * [[xu-ethernet-bridge]]): our own address or broadcast ONLY, nothing
- * protocol-specific. tap0 is a bridge member, so it still sees broadcast/
- * multicast LAN chatter (ARP for other hosts, mDNS, SSDP, ...) regardless
- * of MAC learning - faithfully matching real hardware means dropping all
- * of that here rather than forwarding it into one of the guest's few
- * receive descriptors. */
-static uint32_t rd_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
-}
-
-/* Learn the guest's IP from a frame it just sent: ARP sender-protocol-address
- * (offset 28) or IPv4 source address (offset 26). */
-static void learn_guest_ip(const uint8_t *buf, int len)
-{
-    uint32_t ip = 0;
-    if (len >= 14 && buf[12] == 0x08 && buf[13] == 0x06) {          /* ARP  */
-        if (len >= 32) ip = rd_be32(buf + 28);
-    } else if (len >= 14 && buf[12] == 0x08 && buf[13] == 0x00) {   /* IPv4 */
-        if (len >= 30) ip = rd_be32(buf + 26);
-    }
-    if (ip == 0 || ip == 0xffffffffu) return;
-    if (ip != guest_ip) {
-        log_msg("NET: learned guest IP %u.%u.%u.%u (from its own traffic)",
-                (ip >> 24) & 0xff, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff);
-        guest_ip = ip;
-    }
-}
-
-/* Adopt the source address of a frame the guest transmitted as our station
- * address - see the xu_mac comment for why this stands in for FC_WRTPHYAD.
- * Individual addresses only: a group bit in the source field is malformed,
- * and the all-zero address is what a half-initialised driver emits. */
-static void learn_station_mac(const uint8_t *buf, int len)
-{
-    static const uint8_t zero[6] = { 0, 0, 0, 0, 0, 0 };
-
-    if (len < 12) return;
-    if (buf[6] & 0x01) return;                       /* group bit set */
-    if (memcmp(buf + 6, zero, 6) == 0) return;
-    if (memcmp(buf + 6, xu_mac, 6) == 0) return;     /* unchanged */
-
-    log_msg("NET: station address now %02x:%02x:%02x:%02x:%02x:%02x "
-            "(was %02x:%02x:%02x:%02x:%02x:%02x, learned from guest TX)",
-            buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
-            xu_mac[0], xu_mac[1], xu_mac[2], xu_mac[3], xu_mac[4], xu_mac[5]);
-    memcpy(xu_mac, buf + 6, 6);
-}
-
-/* Pull that address out of a DECnet routing-layer hello the guest transmits.
- * The hello's ID field carries the sender's own AA-00-04-00-xx-yy regardless
- * of the source address on the wire, which is precisely the mismatch we are
- * papering over. Layout after the 0x6003 ethertype, confirmed against a
- * capture of this LAN's own router and of RSX node 1.19:
- *
- *   router : 1b 00 | 0b | 02 00 00 | aa 00 04 00 14 04
- *   endnode: 22 00 | 81 | 0d | 02 00 00 | aa 00 04 00 13 04
- *
- * i.e. a 2-byte little-endian data length, then an OPTIONAL padding field
- * (0x80 set in the first byte, low 7 bits = its total length - the endnode
- * above pads by one), then FLAGS (0x0b router hello, 0x0d endnode hello),
- * TIVER (3), then the 6-byte ID. */
-static void learn_decnet_mac(const uint8_t *buf, int len)
-{
-    int o = 16;                     /* past ethertype and the length field */
-
-    if (len < 18 || buf[12] != 0x60 || buf[13] != 0x03) return;
-    if (o < len && (buf[o] & 0x80)) o += buf[o] & 0x7f;     /* skip padding */
-    if (o >= len) return;
-    if (buf[o] != 0x0b && buf[o] != 0x0d) return;           /* not a hello */
-    dec_is_router = (buf[o] == 0x0b);
-    o += 4;                                                 /* FLAGS + TIVER */
-    if (o + 6 > len) return;
-
-    /* Only ever adopt a genuine Phase IV address, never whatever happens to
-     * sit at that offset in a message we misparsed. */
-    if (buf[o] != 0xaa || buf[o+1] != 0x00 ||
-        buf[o+2] != 0x04 || buf[o+3] != 0x00) return;
-    if (memcmp(buf + o, dec_mac, 6) == 0) return;           /* unchanged */
-
-    log_msg("NET: guest DECnet address %02x:%02x:%02x:%02x:%02x:%02x "
-            "(node %u.%u) - now also accepted on RX",
-            buf[o], buf[o+1], buf[o+2], buf[o+3], buf[o+4], buf[o+5],
-            (buf[o+5] >> 2) & 0x3f,
-            ((unsigned)(buf[o+5] & 0x03) << 8) | buf[o+4]);
-    memcpy(dec_mac, buf + o, 6);
-}
-
-/* Has the guest claimed a DECnet address? Doubles as "this guest is doing
- * DECnet", which is what the ARP fail-open below needs to know. */
-static int dec_mac_known(void)
-{
-    static const uint8_t zero[6] = { 0, 0, 0, 0, 0, 0 };
-    return memcmp(dec_mac, zero, 6) != 0;
-}
-
-/* DEC's own multicast blocks: AB-00-00-xx (DNA - MOP dump/load 01, MOP
- * remote console 02, Phase IV end-node hello 03, router hello 04), AB-00-03
- * and AB-00-04 (LAT), and the 09-00-2B assignment (LAT, LanBridge, and
- * friends). DECnet's whole adjacency mechanism lives in here - hellos are
- * multicast, never unicast or broadcast - so a filter that drops multicast
- * wholesale means a node that transmits happily and is never reachable. */
-static int is_dec_multicast(const uint8_t *buf)
-{
-    if (buf[0] == 0xab && buf[1] == 0x00) {
-        /* AB-00-00-03-00-00 is "all routers" and AB-00-00-04-00-00 is
-         * "all end nodes" - that way round. An endnode's DEUNA has the
-         * all-end-nodes address in its multicast list and NOT all-routers,
-         * so all-routers is the one to drop here: delivering it just burns
-         * a receive descriptor on a frame RSX has to throw away - and
-         * descriptors are exactly what this guest is short of: xubw.mac's
-         * pktin discards whatever arrives while the ring has none free
-         * ("bit #100000,rdre+4 / beq 80$"). Measured on the wire, the
-         * router sends to both groups every cycle, so this is still half
-         * the DECnet traffic we were handing the guest.
-         *
-         * This test used to check for 0x04, which had it exactly backwards:
-         * it dropped the router hellos an endnode needs in order to adopt a
-         * designated router, so the guest sat at "rtr 0.0" forever no matter
-         * what was on the segment. Fixed 2026-09-10 after cppdecnet came up
-         * as an L1 router on br0, saw BAJI and declared the adjacency up,
-         * while BAJI never saw us at all. The two addresses are named in
-         * cppdecnet's src/datalink/bc.cc (all_routers/all_endnodes) and in
-         * its samples/pcap-router.conf, and the wire agrees: BAJI, an
-         * endnode, sends its own hello to AB-00-00-03-00-00. */
-        if (buf[2] == 0x00 && buf[3] == 0x03 &&
-            buf[4] == 0x00 && buf[5] == 0x00 && !dec_is_router)
-            return 0;
-        return 1;
-    }
-    if (buf[0] == 0x09 && buf[1] == 0x00 && buf[2] == 0x2b) return 1;
-    return 0;
-}
-
-/* Address filtering, as a real DEUNA does in hardware - our own address or
- * broadcast - but TIGHTENED for a modern LAN. tap0 is a bridge member, so it
- * sees the full broadcast/multicast racket (ARP for every other host, mDNS,
- * SSDP, ...). A real 10base-T segment carried far less of it, and every one
- * of those frames costs the guest one of its handful of receive descriptors
- * plus an interrupt its slow handler must service - measured on hardware
- * dropping genuine ICMP replies that had already been handed to the core.
- *
- * So: unicast to us is always accepted; broadcast is accepted only when it
- * is an ARP actually asking about the guest's own IP. Until we have learned
- * that IP we accept all ARP (fail open), otherwise the guest could never be
- * resolved in the first place. Non-ARP broadcast is dropped outright.
- *
- * The fail-open needs an exit, though, or it never closes for a guest that
- * simply does not speak IP - and a DECnet-only RSX is exactly that. Measured
- * on hardware: node 1.19 was being handed 60 ARP broadcasts per 30s against
- * 6 router hellos, i.e. 91% of its receive descriptors went to ARP for other
- * hosts, and the hellos only landed when a buffer happened to be free. The
- * adjacency it did form expired 30s later, on the endnode listen timer, and
- * DECnet connections timed out. So once the guest has claimed a DECnet
- * address it has told us what it is, and unmatched ARP goes back to being
- * dropped like any other broadcast.
- *
- * Multicast is where the tightening has to stop: the racket that motivated
- * it is IP multicast (01-00-5e-xx mDNS/SSDP, 33-33-xx IPv6 ND), while the
- * DEC blocks above carry DECnet's and LAT's own control traffic and are
- * quiet on any normal LAN. So DEC multicast is accepted and everything
- * else with the group bit set is dropped, which is also roughly what a
- * DEUNA programmed with DECnet's multicast list would do in hardware. */
-static int rx_filter_decide(const uint8_t *buf, int len)
-{
-    if (len < 6) return 0;
-    if (memcmp(buf, xu_mac, 6) == 0) { rx_acc_unicast++; return 1; }
-    if ((buf[0] & 0x01) == 0 && memcmp(buf, dec_mac, 6) == 0) {
-        rx_acc_unicast++;               /* the guest's DECnet address */
-        return 1;
-    }
-
-    if (memcmp(buf, "\xff\xff\xff\xff\xff\xff", 6) == 0) {
-        if (len >= 14 && buf[12] == 0x08 && buf[13] == 0x06) {      /* ARP */
-            uint32_t gip = guest_ip;
-            /* target protocol address sits at offset 38 */
-            if ((gip == 0 && !dec_mac_known()) ||
-                len < 42 || rd_be32(buf + 38) == gip) {
-                rx_acc_bcast++;
-                return 1;
-            }
-        }
-        rx_drop_bcast++;
-        return 0;
-    }
-
-    if (buf[0] & 0x01) {                                    /* multicast */
-        if (is_dec_multicast(buf)) { rx_acc_mcast++; return 1; }
-        rx_drop_other++;
-        return 0;
-    }
-
-    rx_drop_other++;
-    return 0;
-}
-
-/* The filter proper, plus the -F escape hatch. The decision is always made
- * (and counted) so the stats keep describing what the filter would have
- * done; -F only changes what we do with a "no". */
-static int rx_addressed_to_us(const uint8_t *buf, int len)
-{
-    if (rx_filter_decide(buf, len)) return 1;
-    if (rx_filter_off) { rx_acc_promisc++; return 1; }
-    return 0;
-}
-
-static void *rx_thread(void *arg)
-{
-    int fd = *(int *)arg;
-    uint8_t buf[MAXPAY];
-
-    for (;;) {
-        struct pollfd pfd;
-        int pr;
-
-        if (g_stop) break;
-
-        /* Wait with a timeout rather than parking in read() forever, so
-         * g_stop is honoured promptly on shutdown. */
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        pr = poll(&pfd, 1, 200);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            log_msg("NET: rx_thread: poll(tap) failed: %s", strerror(errno));
-            break;
-        }
-        if (pr == 0) continue;                      /* idle tick */
-
-        /* Drain everything currently readable - one poll() wakeup can cover
-         * several queued frames, and leaving them sitting in the kernel's
-         * tap queue just delays them. */
-        for (;;) {
-            ssize_t n = read(fd, buf, sizeof(buf));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                log_msg("NET: rx_thread: read(tap) failed: %s", strerror(errno));
-                return NULL;
-            }
-            if (n < 1) break;
-            if (!rx_addressed_to_us(buf, (int)n)) continue;
-
-            pthread_mutex_lock(&rxq_lock);
-            if (rxq_count < RXQ_DEPTH) {
-                memcpy(rxq[rxq_head].buf, buf, (size_t)n);
-                rxq[rxq_head].len = (int)n;
-                rxq_head = (rxq_head + 1) % RXQ_DEPTH;
-                rxq_count++;
-            } else {
-                rx_drop_qfull++;   /* full: drop, as a real NIC's ring does */
-            }
-            pthread_mutex_unlock(&rxq_lock);
-        }
-    }
-    return NULL;
-}
-
-/* ---- outbound (guest -> LAN) queue -------------------------------------
- * serve_net() must answer the core's interrupt and hand back rx_buf as fast
- * as it can; it has no business sitting in a write() to tap0 while the run
- * engine waits on it. So it only enqueues here, and tx_thread does the
- * actual (non-blocking) write. Same drop-when-full policy as RX: a real
- * overloaded interface drops rather than adding unbounded delay. */
-typedef struct {
-    uint8_t buf[MAXPAY];
-    int     len;
-} txframe_t;
-
-#define TXQ_DEPTH 32
-static txframe_t txq[TXQ_DEPTH];
-static int txq_head = 0, txq_tail = 0, txq_count = 0;
-static pthread_mutex_t txq_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  txq_cv   = PTHREAD_COND_INITIALIZER;
-
-static void txq_push(const uint8_t *b, int len)
-{
-    if (len < 1 || len > MAXPAY) return;
-    pthread_mutex_lock(&txq_lock);
-    if (txq_count < TXQ_DEPTH) {
-        memcpy(txq[txq_head].buf, b, (size_t)len);
-        txq[txq_head].len = len;
-        txq_head = (txq_head + 1) % TXQ_DEPTH;
-        txq_count++;
-        tx_enq++;
-        pthread_cond_signal(&txq_cv);
-    } else {
-        tx_drop_qfull++;
-    }
-    pthread_mutex_unlock(&txq_lock);
-}
-
-static void *tx_thread(void *arg)
-{
-    net_t *n = (net_t *)arg;
-
-    for (;;) {
-        txframe_t f;
-
-        pthread_mutex_lock(&txq_lock);
-        while (txq_count == 0 && !g_stop) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 1;
-            pthread_cond_timedwait(&txq_cv, &txq_lock, &ts);
-        }
-        if (txq_count == 0) {           /* woken only by g_stop */
-            pthread_mutex_unlock(&txq_lock);
-            if (g_stop) break;
-            continue;
-        }
-        f = txq[txq_tail];
-        txq_tail = (txq_tail + 1) % TXQ_DEPTH;
-        txq_count--;
-        pthread_mutex_unlock(&txq_lock);
-
-        for (;;) {
-            ssize_t w = write(n->tapfd, f.buf, (size_t)f.len);
-            if (w >= 0) {
-                tx_written++;
-                net_tx_bytes += (unsigned long long)f.len;
-                net_last_tx_ms = now_ms();
-                break;
-            }
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                struct pollfd pfd;
-                pfd.fd = n->tapfd;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                poll(&pfd, 1, 100);     /* tap0 backed up - wait briefly */
-                if (g_stop) break;
-                continue;
-            }
-            log_msg("NET: write(tap) failed: %s", strerror(errno));
-            break;
-        }
-    }
-    log_msg("NET: tx thread exiting");
-    return NULL;
-}
-
-/* Pop one queued frame into `out` (caller-supplied, >= MAXPAY bytes).
- * Returns the frame length, or -1 if the queue is empty. `remaining` (may
- * be NULL) gets the queue depth AFTER the pop, for the header's queued-
- * count field. */
-static int rxq_pop(uint8_t *out, int *remaining)
-{
-    int len = -1;
-    pthread_mutex_lock(&rxq_lock);
-    if (rxq_count > 0) {
-        len = rxq[rxq_tail].len;
-        memcpy(out, rxq[rxq_tail].buf, (size_t)len);
-        rxq_tail = (rxq_tail + 1) % RXQ_DEPTH;
-        rxq_count--;
-    }
-    if (remaining) *remaining = rxq_count;
-    pthread_mutex_unlock(&rxq_lock);
-    return len;
-}
-
-/* Buffer-window word <-> byte helpers. Wire/byte-order convention (see
- * xuaxi.vhd's header): PDP-11 memory address N = wire byte N, i.e. word i
- * holds byte 2i in bits(7:0) and byte 2i+1 in bits(15:8). */
-static void bytes_to_words(const uint8_t *b, int nbytes, volatile uint32_t *regs)
-{
-    int i;
-    for (i = 0; i < (nbytes + 1) / 2; i++) {
-        uint16_t lo = (uint16_t)b[2 * i];
-        uint16_t hi = (2 * i + 1 < nbytes) ? (uint16_t)b[2 * i + 1] : 0;
-        regs[i] = (uint32_t)(lo | (hi << 8));
-    }
-}
-
-static void words_to_bytes(volatile uint32_t *regs, int nbytes, uint8_t *b)
-{
-    int i;
-    for (i = 0; i < (nbytes + 1) / 2; i++) {
-        uint32_t w = regs[i];
-        b[2 * i] = (uint8_t)(w & 0xff);
-        if (2 * i + 1 < nbytes) b[2 * i + 1] = (uint8_t)((w >> 8) & 0xff);
-    }
-}
-
-/* Independent liveness check for the embedded XU CPU (xu.vhd's cpu0), via
- * xuaxi.vhd's free-running HEARTBEAT register. serve_net() below blocks on
- * the UIO interrupt and only ever wakes for real guest traffic, so it can't
- * double as a liveness poll when the guest is idle or hung - this is a
- * separate thread that just samples the register directly (a plain memory
- * read, no interrupt involved) every second and logs a state change. Purely
- * diagnostic: never touches STATUS/LEN/DONE or any of the real frame path. */
-static void *heartbeat_thread(void *arg)
-{
-    net_t *n = (net_t *)arg;
-
-    for (;;) {
-        uint32_t hb;
-        uint64_t now;
-        int was_alive;
-
-        if (g_stop) break;
-        sleep(1);
-        if (g_stop) break;
-
-        hb = n->regs[NET_REG_HEARTBEAT];
-        now = now_ms();
-        was_alive = n->heartbeat_alive;
-
-        {
-            uint32_t rs = n->regs[NET_REG_RUNSTATS] & 0xffff;
-            if (rs != n->run_start_last) {
-                n->run_start_last = rs;
-                n->run_last_change_ms = now;
-            }
-        }
-
-        if (hb != n->heartbeat_last) {
-            n->heartbeat_last = hb;
-            n->heartbeat_last_change_ms = now;
-            n->heartbeat_alive = 1;
-            if (!was_alive)
-                log_msg("NET: heartbeat resumed (xu0 alive, HEARTBEAT=%u)", hb);
-        } else if (n->heartbeat_last_change_ms &&
-                   now - n->heartbeat_last_change_ms > NET_HEARTBEAT_STALE_MS) {
-            n->heartbeat_alive = 0;
-            if (was_alive)
-                log_msg("NET: heartbeat STALLED - HEARTBEAT stuck at %u for >%dms "
-                         "(xu0's clock/logic domain appears wedged)",
-                         hb, NET_HEARTBEAT_STALE_MS);
-        }
-    }
-    return NULL;
-}
-
-/* Network serving loop - mirrors serve_bus()'s arm-then-block-on-UIO-read
- * shape, adapted for the buffer-window/STATUS/LEN/DONE register map and
- * the tx_buf-drain/rx_buf-refresh wire protocol (see the file header). */
-static void *serve_net(void *arg)
-{
-    net_t *n = (net_t *)arg;
-    uint8_t rxseq = 0;
-
-    log_msg("NET: serving XU network bridge: MAC %02x:%02x:%02x:%02x:%02x:%02x, "
-            "tap=%s", xu_mac[0], xu_mac[1], xu_mac[2], xu_mac[3], xu_mac[4],
-            xu_mac[5], n->ifname);
-
-    for (;;) {
-        uint8_t txbytes[HDRLEN + MAXPAY];
-        uint8_t rxbytes[HDRLEN + MAXPAY];
-        rxframe_t popped;
-        int txlen, rxlen, rxremaining;
-        int have_rx;
-
-        if (g_stop) break;
-
-        /* Same "check STATUS before blocking" idiom as serve_bus() above -
-         * a request already latched before we opened the UIO device would
-         * otherwise be missed. */
-        if (!(n->regs[NET_REG_STATUS] & 1)) {
-            uint32_t one = 1, cnt;
-            ssize_t r;
-            if (write(n->uiofd, &one, sizeof(one)) < 0)
-                log_msg("NET: write(uio, enable) failed: %s", strerror(errno));
-            r = read(n->uiofd, &cnt, sizeof(cnt));
-            if (r < 0) {
-                if (errno == EINTR) { if (g_stop) break; continue; }
-                log_msg("NET: read(uio) failed: %s", strerror(errno));
-                break;
-            }
-        }
-
-        if (!(n->regs[NET_REG_STATUS] & 1)) continue;   /* spurious wake */
-
-        /* ---- drain tx_buf: the frame the guest just transmitted ---- */
-        txlen = (int)(n->regs[NET_REG_LEN] & 0x7ff);   /* bytes, matches xuaxi's 11-bit RL */
-        if (txlen > (int)sizeof(txbytes)) txlen = sizeof(txbytes);
-        words_to_bytes(n->regs, txlen, txbytes);
-
-        /* Rate-limited raw header dump. The buffer turns over ~2000x/sec, so
-         * sampling it from outside with devmem races hopelessly; this shows
-         * exactly what the daemon itself decodes, once a second, including
-         * the cases the magic check below silently swallows. */
-        if (verbose) {
-            static uint64_t last_hdr_dump_ms = 0;
-            uint64_t nowms = now_ms();
-            if (nowms - last_hdr_dump_ms >= 1000) {
-                last_hdr_dump_ms = nowms;
-                log_msg("NET: txbuf hdr %02x %02x %02x %02x %02x %02x %02x %02x "
-                        "%02x %02x %02x %02x (txlen=%d len@4=%d)",
-                        txbytes[0], txbytes[1], txbytes[2], txbytes[3],
-                        txbytes[4], txbytes[5], txbytes[6], txbytes[7],
-                        txbytes[8], txbytes[9], txbytes[10], txbytes[11],
-                        txlen, (txbytes[4] << 8) | txbytes[5]);
-            }
-        }
-
-        if (txlen >= HDRLEN && txbytes[0] == 0xa0 && txbytes[1] == 0xa0) {
-            int framelen = (txbytes[4] << 8) | txbytes[5];
-            if (framelen > 0 && framelen <= txlen - HDRLEN && framelen <= MAXPAY) {
-                /* Hand off to tx_thread rather than writing here: this
-                 * thread owes the core a prompt DONE, and tap0 must never
-                 * be allowed to stall the run engine. */
-                txq_push(txbytes + HDRLEN, framelen);
-                learn_station_mac(txbytes + HDRLEN, framelen);
-                learn_decnet_mac(txbytes + HDRLEN, framelen);
-                learn_guest_ip(txbytes + HDRLEN, framelen);
-                if (verbose)
-                    log_msg("NET: TX: %d bytes queued for %s", framelen, n->ifname);
-            } else if (framelen > 0) {
-                log_msg("NET: TX: bad/oversized frame length %d (txlen=%d) - dropped",
-                         framelen, txlen);
-            }
-        }
-
-        /* ---- refresh rx_buf: the next frame (if any) for the guest ---- */
-        have_rx = (rxlen = rxq_pop(popped.buf, &rxremaining)) >= 0;
-
-        memset(rxbytes, 0, sizeof(rxbytes));
-        rxbytes[0] = 0xaa;
-        rxbytes[1] = 0x55;
-        rxbytes[2] = rxseq++;
-        rxbytes[3] = (uint8_t)(rxremaining > 255 ? 255 : rxremaining);
-        memcpy(rxbytes + 6, xu_mac, 6);   /* every cycle - see the header comment */
-
-        if (have_rx) {
-            int framelen = rxlen;
-            int wirelen = framelen;
-            uint32_t crc;
-            if (wirelen < MINRECVFRAME) wirelen = MINRECVFRAME;
-            memcpy(rxbytes + HDRLEN, popped.buf, (size_t)framelen);
-            if (wirelen > framelen)
-                memset(rxbytes + HDRLEN + framelen, 0, (size_t)(wirelen - framelen));
-            crc = crc32(rxbytes + HDRLEN, (size_t)wirelen);
-            /* trailer content is never checked by xubw.mac - written anyway
-             * for wire-format fidelity */
-            if (HDRLEN + wirelen + 4 <= (int)sizeof(rxbytes)) {
-                rxbytes[HDRLEN + wirelen + 0] = (uint8_t)(crc & 0xff);
-                rxbytes[HDRLEN + wirelen + 1] = (uint8_t)((crc >> 8) & 0xff);
-                rxbytes[HDRLEN + wirelen + 2] = (uint8_t)((crc >> 16) & 0xff);
-                rxbytes[HDRLEN + wirelen + 3] = (uint8_t)((crc >> 24) & 0xff);
-            }
-            wirelen += 4;   /* "as if a 4-byte FCS trailer", per xubw.mac's own convention */
-            rxbytes[4] = (uint8_t)((wirelen >> 8) & 0xff);
-            rxbytes[5] = (uint8_t)(wirelen & 0xff);
-            if (verbose)
-                log_msg("NET: RX: %d bytes delivered from queue (remaining=%d)",
-                         framelen, rxremaining);
-            net_rx_deliv++;
-            net_rx_bytes += (unsigned long long)framelen;
-            net_last_rx_ms = now_ms();
-            rxlen = HDRLEN + wirelen;
-        } else {
-            rxlen = HDRLEN;
-        }
-
-        if (rxlen > (int)sizeof(rxbytes)) rxlen = (int)sizeof(rxbytes);
-        if (rxlen > NET_BUF_WORDS_MAX * 2) rxlen = NET_BUF_WORDS_MAX * 2;
-        bytes_to_words(rxbytes, rxlen, n->regs);
-
-        /* tell the core: tx_buf drained, rx_buf refreshed */
-        n->regs[NET_REG_DONE] = 0;
-    }
-
-    log_msg("NET: serving thread exiting");
-    return NULL;
-}
-
 int main(int argc, char **argv)
 {
     const char *logpath = NULL;
@@ -2434,12 +1540,10 @@ int main(int argc, char **argv)
     int rl_seed_n = 0;
     int have_config;
     int i;
-    pthread_t panel_tid, tu58_tid, rl_tid, rh_tid, net_tid, rxtid, hbtid, txtid;
+    pthread_t panel_tid, tu58_tid, rl_tid, rh_tid, xu_tid;
     int panel_thread_started = 0, tu58_thread_started = 0;
     int rh_thread_started = 0;
-    int net_thread_started = 0;
-    int hb_thread_started = 0;
-    int tx_thread_started = 0;
+    int xu_thread_started = 0;
     static const char *usage =
         "usage: pdp11-hostd [-v] [-s] [-r] [-d] [-F] [-p <port>] [-D <imgdir>] "
         "[-c <configfile>] [-R <rh0-image>] [-i <tap-ifname>] [-W <wwwdir>] "
@@ -2467,7 +1571,7 @@ int main(int argc, char **argv)
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0) verbose = 1;
-        else if (strcmp(argv[i], "-F") == 0) rx_filter_off = 1;
+        else if (strcmp(argv[i], "-F") == 0) xu_filter_off = 1;
         else if (strcmp(argv[i], "-s") == 0) swap = 1;
         else if (strcmp(argv[i], "-r") == 0) do_reset = 1;
         else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) logpath = argv[++i];
@@ -2478,7 +1582,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-T") == 0 && i + 1 < argc) tu58_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) config_path = argv[++i];
         else if (strcmp(argv[i], "-R") == 0 && i + 1 < argc) rh_seed_img = argv[++i];
-        else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) g_net.ifname = argv[++i];
+        else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) xu_ifname = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stderr, "%s", usage);
             return 1;
@@ -2496,9 +1600,10 @@ int main(int argc, char **argv)
     setvbuf(logfp, NULL, _IOLBF, 0);
     log_msg("=== pdp11-hostd starting (pid %d) ===", (int)getpid());
     log_msg("verbose = %d, log = %s, config = %s", verbose, logpath, config_path);
-    if (rx_filter_off)
-        log_msg("NET: -F given: RX address filter DISABLED - every frame on "
-                "%s goes to the guest", g_net.ifname);
+    xu_verbose = verbose;
+    if (xu_filter_off)
+        log_msg("XU: -F given: RX address filter DISABLED - every frame on "
+                "%s goes to the guest", xu_ifname);
 
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);
@@ -2542,8 +1647,9 @@ int main(int argc, char **argv)
         log_msg("FATAL: RL bus UIO setup failed");
         return 1;
     }
-    setup_bus(&g_rh);   /* non-fatal: RP06 support just stays disabled this run */
-    setup_net(&g_net);  /* non-fatal: networking stays disabled this run (e.g. have_xu_net=0) */
+    setup_bus(&g_rh);       /* non-fatal: RP06 support just stays disabled this run */
+    xu_setup(xu_ifname);    /* non-fatal: networking stays disabled this run
+                             * (e.g. a have_xu_soft=0 bitstream) */
 
     /* Web front panel + REST API (swap images at runtime). -p 0 disables
      * both. The panel thread only pushes when a browser is actually
@@ -2587,47 +1693,25 @@ int main(int argc, char **argv)
             rh_thread_started = 1;
     }
 
-    if (g_net.present) {
-        g_net.tapfd = open_tap(g_net.ifname);
-        if (g_net.tapfd < 0) {
-            log_msg("NET: could not open tap device %s - networking disabled this run",
-                    g_net.ifname);
-        } else {
-            setup_bridge(g_net.ifname);
-            if (pthread_create(&rxtid, NULL, rx_thread, &g_net.tapfd) != 0) {
-                log_msg("NET: pthread_create(rx_thread) failed (%s) - networking disabled "
-                        "this run", strerror(errno));
-            } else if (pthread_create(&txtid, NULL, tx_thread, &g_net) != 0) {
-                log_msg("NET: pthread_create(tx_thread) failed (%s) - networking disabled "
-                        "this run", strerror(errno));
-            } else if (pthread_create(&net_tid, NULL, serve_net, &g_net) != 0) {
-                log_msg("NET: pthread_create(serve_net) failed (%s) - networking disabled "
-                        "this run", strerror(errno));
-            } else {
-                tx_thread_started = 1;
-                net_thread_started = 1;
-                if (pthread_create(&hbtid, NULL, heartbeat_thread, &g_net) != 0)
-                    log_msg("NET: pthread_create(heartbeat_thread) failed (%s) - "
-                            "heartbeat monitoring disabled this run", strerror(errno));
-                else
-                    hb_thread_started = 1;
-            }
-        }
+    /* One thread for the whole port, where the old design needed four
+     * (serve_net + rx + tx + heartbeat) plus two mutex-protected queues. The
+     * ring state has a single owner now, so there is nothing to lock. */
+    if (xu_present()) {
+        if (pthread_create(&xu_tid, NULL, xu_thread, NULL) != 0)
+            log_msg("XU: pthread_create failed (%s) - networking disabled this run",
+                    strerror(errno));
+        else
+            xu_thread_started = 1;
     }
 
     ui_event("ok", "pdp11-hostd ready: %s %s, %s %s, XU network %s",
              g_rl.ctrl, g_rl.present ? "online" : "ABSENT",
              g_rh.ctrl, g_rh.present ? "online" : "absent",
-             g_net.present ? "online" : "absent");
+             xu_present() ? "online" : "absent");
 
     pthread_join(rl_tid, NULL);
     if (rh_thread_started) pthread_join(rh_tid, NULL);
-    if (net_thread_started) pthread_join(net_tid, NULL);
-    if (tx_thread_started) {
-        pthread_cond_broadcast(&txq_cv);   /* wake it so it sees g_stop */
-        pthread_join(txtid, NULL);
-    }
-    if (hb_thread_started) pthread_join(hbtid, NULL);
+    if (xu_thread_started) pthread_join(xu_tid, NULL);
     if (panel_thread_started) pthread_join(panel_tid, NULL);
     if (tu58_thread_started) pthread_join(tu58_tid, NULL);
     if (g_httpd) httpd_stop(g_httpd);

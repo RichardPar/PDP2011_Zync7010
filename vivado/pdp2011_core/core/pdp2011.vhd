@@ -580,6 +580,11 @@ component mmu is
       sr0out_debug : out std_logic_vector(15 downto 0);
       have_odd_abort : out integer range 0 to 255;
 
+-- read-only UNIBUS map tap, for xusoft.vhd / the software DEUNA - see mmu.vhd
+      ubm_index : in std_logic_vector(4 downto 0) := "00000";
+      ubm_data : out std_logic_vector(21 downto 0);
+      ubm_enable : out std_logic;
+
       psw : in std_logic_vector(15 downto 0);
       id : in std_logic;
       reset : in std_logic;

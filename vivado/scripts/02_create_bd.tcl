@@ -83,9 +83,10 @@ connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi
 # IRQ (it has no polled mode - a driverless first attempt failed with "IRQ index
 # 0 not found"). Linux sees them as /dev/ttyUL* (raw, no getty).
 # In0..In2 = uartlites, In3 = RL disk backend, In4 = RH (RP06) disk backend,
-# In5 = network (xuaxi/pdp11-hostd) backend
+# In5 = network (xuaxi/pdp11-hostd) backend, In6 = XU port registers
+# (xusoft/pdp11-hostd's software DEUNA)
 set uart_irq_concat [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat uart_irq_concat]
-set_property -dict [list CONFIG.NUM_PORTS {6}] [get_bd_cells uart_irq_concat]
+set_property -dict [list CONFIG.NUM_PORTS {7}] [get_bd_cells uart_irq_concat]
 connect_bd_net [get_bd_pins uart_irq_concat/dout] [get_bd_pins processing_system7_0/IRQ_F2P]
 
 set ser_bauds {19200 9600 9600}
@@ -127,7 +128,8 @@ connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi
 
 set axi_interconn_expansion [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect axi_interconn_expansion]
 # M00 = RL disk backend, M01 = RH (RP06) disk backend, M02 = network
-# (xuaxi/pdp11-hostd) backend, M03-M05 = spare for future PS-facing devices
+# (xuaxi/pdp11-hostd) backend, M03 = XU port registers (xusoft), M04-M05 =
+# spare for future PS-facing devices
 set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {6}] [get_bd_cells axi_interconn_expansion]
 
 connect_bd_intf_net [get_bd_intf_pins axi_interconn_gp0/M05_AXI] [get_bd_intf_pins axi_interconn_expansion/S00_AXI]
@@ -140,7 +142,7 @@ foreach mi {M00 M01 M02 M03 M04 M05} {
    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins axi_interconn_expansion/${mi}_ACLK]
    connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi_interconn_expansion/${mi}_ARESETN]
 }
-# M03-M05's own AXI data pins stay unconnected (no address assigned) until a
+# M04-M05's own AXI data pins stay unconnected (no address assigned) until a
 # future device claims one - the interconnect IP still requires every
 # enabled master port's clock/reset wired regardless, or validate_bd_design
 # errors on "clock pins not connected to a valid clock source" even for a
@@ -217,6 +219,19 @@ connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins zyn
 connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins zynq_top_0/net_s_axi_aresetn]
 connect_bd_net [get_bd_pins zynq_top_0/net_irq] [get_bd_pins uart_irq_concat/In5]
 
+# --- XU port registers (xusoft): axi_interconn_expansion/M03 -> zynq_top_0's
+# inferred xu_s_axi AXI-Lite slave; same clock/reset; irq -> concat In6.
+# This is the SOFTWARE DEUNA path - the PL carries only PCSR0-3 and the BR5
+# interrupt, and pdp11-hostd walks the descriptor rings directly in the
+# guest's memory (PS DDR). Deliberately its own address/irq rather than
+# reusing the xuaxi slot above, so both designs stay wired and a bitstream
+# picks between them with zynq_top.vhd's have_xu_net/have_xu_soft constants
+# alone. See xusoft.vhd's header. ---
+connect_bd_intf_net [get_bd_intf_pins axi_interconn_expansion/M03_AXI] [get_bd_intf_pins zynq_top_0/xu_s_axi]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins zynq_top_0/xu_s_axi_aclk]
+connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins zynq_top_0/xu_s_axi_aresetn]
+connect_bd_net [get_bd_pins zynq_top_0/xu_irq] [get_bd_pins uart_irq_concat/In6]
+
 # --- AXI4 -> AXI3 protocol converter into S_AXI_HP0 (Zynq-7000 HP ports are
 # AXI3-only) ---
 set axi_protocol_convert_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter axi_protocol_convert_0]
@@ -276,6 +291,12 @@ assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0
 set net_seg [get_bd_addr_segs -of_objects [get_bd_intf_pins zynq_top_0/net_s_axi]]
 assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
    $net_seg -offset 0x43020000 -range 64K -force
+
+# XU port registers (xusoft) at 0x43030000 - next free 64K slot; pdp11-hostd
+# finds it by its UIO map0 address, same as every other bridge here
+set xu_seg [get_bd_addr_segs -of_objects [get_bd_intf_pins zynq_top_0/xu_s_axi]]
+assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
+   $xu_seg -offset 0x43030000 -range 64K -force
 
 validate_bd_design
 save_bd_design

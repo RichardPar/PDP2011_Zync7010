@@ -2,9 +2,16 @@
 # flash_bootbin_net.sh - push the freshly built BOOT.BIN.new to the running
 # board's SD FAT partition over the network (no card removal). Backs up the
 # existing on-card BOOT.BIN to BOOT.BIN.bak first, then verifies by md5.
+#
+# Usage: flash_bootbin_net.sh [path-to-BOOT.BIN]
+#   Defaults to deploy/BOOT.BIN.new, which is what the bootgen repackage
+#   shortcut produces. A full `./build.sh petalinux` instead writes
+#   deploy/BOOT.BIN, so pass that explicitly after a full build.
 set -e
-NEW=/home/richard/Xilinx/Projects/PDP2011_Zync7010/deploy/BOOT.BIN.new
-BOARD=petalinux@192.168.10.192
+NEW=${1:-/home/richard/Xilinx/Projects/PDP2011_Zync7010/deploy/BOOT.BIN.new}
+# Board address. The board has moved before (was 192.168.10.192); override
+# without editing:  BOARD=petalinux@<ip> ./scripts/<script>
+BOARD=${BOARD:-petalinux@192.168.10.185}
 PW=123456
 B=/run/media/BOOT-mmcblk0p1
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10"

@@ -476,30 +476,39 @@ see the comment on the node for how to refresh it.
 
 ## Networking: XU (DEUNA)
 
-The guest has a working Ethernet interface: 2.11BSD sees a DEUNA as `de0` and
-routes over the LAN at 0% packet loss. Controlled by `have_xu_net` in
-`zynq_top.vhd`; setting it to `0` and rebuilding removes networking without
-any other wiring change.
+The guest has an Ethernet interface: 2.11BSD sees a DEUNA as `de0` and routes
+over the LAN. Controlled by `have_xu_soft` in `zynq_top.vhd`; setting it to
+`0` and rebuilding removes networking without any other wiring change.
 
 ### Implementation
 
-`xu.vhd` (from the upstream pdp2011 core) already contained a complete DEUNA
-implementation that had never been enabled: a second, embedded PDP-11 core
-(`cpu0`/`mmu0`, with its own console and line clock on a private local
-unibus) executing pre-assembled DEUNA microcode. That microcode implements
-PCSR0-3, GETPCBB/GETCMD/PDMD and the descriptor rings.
+The DEUNA is implemented **in software on the PS**. The PL
+(`core/xusoft.vhd`) carries only the guest-facing PCSR0-3 port registers and
+the BR5 interrupt — copied unchanged out of `xu.vhd`, so the guest sees a
+bit-identical device at `774510`, vector `120`. Everything else the
+controller does — port commands, the PCB, the transmit/receive descriptor
+rings, the address filter — runs in `pdp11-hostd` (`xu_deuna.c`), working
+directly on the guest's own memory: the PDP-11's RAM is PS DDR
+(`0x1F800000`, see `ddr_mem.vhd`), so Linux can simply `mmap` it.
 
-Upstream, that microcode drives a physical ESP32 over bit-banged SPI. This
-project replaces only the SPI half: `core/xuaxi.vhd` presents the microcode's
-existing XF/RT/RL/SRDY register contract unchanged, and bridges it over
-AXI-Lite to `pdp11-hostd` on the PS, which moves frames to and from a Linux
-`tap0` joined to `br0` alongside `eth0`.
+The port-command and ring logic derives from SIMH's `pdp11_xu.c`, whose
+copyright notice `xu_deuna.c` retains.
 
-Consequently the repository contains no DEUNA protocol or descriptor-ring
-logic — only a byte-buffer shuttle and the ESP32 wire framing.
-`docs/xu-networking-plan.md` documents the register map, wire framing,
-diagnostic registers, the two defects found during bring-up, and the
-hypotheses that were tested and refuted.
+This replaces an earlier design that kept upstream's *second, embedded
+PDP-11* running DEUNA microcode inside `xu.vhd`, with the daemon
+impersonating an ESP32 on the far end of that microcode's byte shuttle. It
+worked, but cost ~370 µs of gated-clock DMA per poll whether or not a packet
+existed, took a Linux interrupt round-trip inside every poll, and — the
+reason it was replaced — delivered received frames **blind**: with no free
+descriptor in the guest's 6-entry ring, the microcode discarded the frame
+with no error flag and no counter. The software port checks descriptor
+ownership *before* dequeuing, so a busy guest stalls the queue instead of
+losing traffic.
+
+That design is still in the tree and still builds (`have_xu_net := 1`,
+`have_xu_soft := 0`). `docs/xu-networking-plan.md` documents both, including
+the two defects found during its bring-up and the hypotheses that were tested
+and refuted.
 
 ### Configuration
 
@@ -591,7 +600,7 @@ build.sh             top-level build: bitstream + PetaLinux -> deploy/
 vivado/
   pdp2011_core/
     core/              pdp2011 core VHDL (+ sddisk.vhd, the AXI disk backend,
-                       and xuaxi.vhd, the AXI network backend for xu/DEUNA)
+                       and xusoft.vhd, the DEUNA port registers)
     zynq_top.vhd       top level: unibus + ddr_mem + KL11s + panel
     ddr_mem.vhd        PDP-11 bus <-> S_AXI_HP0 DDR3 bridge
     neopixel_driver.vhd  WS2812 driver
@@ -609,7 +618,8 @@ scripts/
   build_pdp11_hostd.sh, deploy_pdp11_hostd.sh   fast daemon-only rebuild/redeploy
   dlctl.sh                                      disk image swap over the REST API
 docs/
-  xu-networking-plan.md   XU/DEUNA networking: design, bugs, diagnostics
+  xu-networking-plan.md   XU/DEUNA networking: the software DEUNA, plus
+                          the superseded ESP32 bridge and its bug history
 disks/
   rtv53_sd.img, xxdp25_sd.img   RL02 images (served by pdp11-hostd as dl0.img/dl1.img)
   211bsd-rp06.img                RP06 image (served as db0.img, see "File-backed RH/RP06 disk")

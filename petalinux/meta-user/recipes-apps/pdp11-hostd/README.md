@@ -2,8 +2,8 @@
 
 Serves every PS-facing PDP-11 device bridge from one process: the RL and
 RH/RP06 disks from image files on the ARM side (a fake SD card in Linux),
-and the XU (DEUNA) network bridge as a Linux tap device bridged with eth0.
-All three PL bridges (`sddisk.vhd` x2, `xuaxi.vhd`) now share one AXI-Lite
+and the XU (DEUNA) network port onto a Linux tap device bridged with eth0.
+All the PL bridges (`sddisk.vhd` x2, `xusoft.vhd`) share one AXI-Lite
 expansion bus in the FPGA fabric (`vivado/scripts/02_create_bd.tcl`); this
 daemon is the PS-side match - one binary, one init service, replacing the
 earlier separate `pdp11-diskd`/`pdp11-espd` pair.
@@ -19,7 +19,7 @@ drawn as the real peripherals, lamps and all. See "Web front panel" below.
 Each served device is independently optional at runtime: RL is required
 (fatal if its UIO device isn't found), RH and the network bridge are both
 "disabled this run" if their UIO devices aren't present - e.g. a bitstream
-built with `have_xu_net=0` (see `zynq_top.vhd`) still serves disks normally.
+built with `have_xu_soft=0` (see `zynq_top.vhd`) still serves disks normally.
 
 ## Disks: how they talk to the PL
 
@@ -38,50 +38,55 @@ a full 512 bytes/256 words, no padding needed. `BLOCK` is linear across all
 units on a bus with more than one (RL only), so the daemon splits it:
 `unit = BLOCK / unit_sectors`, `local = BLOCK % unit_sectors`.
 
-## Network: how it talks to the PL
+## Network: a software DEUNA
 
-See `docs/xu-networking-plan.md` for the full protocol writeup (register
-map, wire framing, the microcode MAC-bootstrap subtlety). In short: one
-AXI-Lite `xuaxi.vhd` bridge presents a buffer window (write -> the frame
-the guest is about to receive, read -> the frame it just sent) plus
-STATUS/LEN/DONE registers; this daemon drains outgoing frames to a tap
-device and refreshes incoming frames from it, reimplementing the real
-ESP32 reference firmware's exact wire framing against Linux networking
-instead of Wi-Fi.
+The whole controller lives in `xu_deuna.c`. The PL (`xusoft.vhd`) carries
+only the guest-facing PCSR0-3 port registers and the BR5 interrupt; the port
+commands, the PCB, the descriptor rings and the address filter all run here,
+against the guest's own memory - the PDP-11's RAM is PS DDR at `0x1F800000`,
+so the daemon `mmap`s it. See `docs/xu-networking-plan.md` for the full
+writeup, and `xu_deuna.c`'s own header for the details.
 
 | Offset | Meaning |
 |---|---|
-| `0x0000`-`0x0C7F` | frame buffer window (write -> rx_buf, read -> tx_buf) |
-| `0x1000` | STATUS: bit0 = a run is pending |
-| `0x1004` | LEN: run length in bytes |
-| `0x1008` | DONE: daemon writes when tx drained and rx refreshed |
-| `0x100C` | HEARTBEAT (diagnostic) |
-| `0x1010` | DEBUG1: DMA state + srdy (diagnostic) |
-| `0x1014` | RUNSTATS: run start/done counts (diagnostic) |
-| `0x1018` | DEBUG2: PCSR0/1 + npr/npg (diagnostic) |
-| `0x101C` | DEBUG3: ifetch + guest-memory access counts (diagnostic) |
+| `0x00`-`0x0C` | PCSR0-3, read as the port sees them |
+| `0x10` | CMD: set/clear PCSR0 event bits, clear pcmw/rset, set PCSR1 state |
+| `0x1C` | STATUS: pcmw, rset, reset_seen, cmd_busy, guest-write + overrun counts |
+| `0x20` | ack reset_seen |
+| `0x24` | HEARTBEAT (diagnostic) |
 
-The diagnostic registers are read-only and surfaced in `/status`. They are
-what localised the two bring-up bugs; the networking doc explains how to
-triage with them.
+The interrupt is level-triggered and is exactly `pcmw or rset` - a real port
+command, nothing else - so the daemon is woken only when there is something
+to do.
 
 ### Threading
 
-`serve_net()` owes the core a prompt DONE, so it never touches the tap
-device: it only moves frames between the buffer window and two queues.
-`rx_thread` poll()s the (non-blocking) tap and drains to EAGAIN; `tx_thread`
-owns all injection. Both queues drop when full rather than adding unbounded
-delay, matching what a real overloaded interface does.
+One thread, a `poll()` over `{uio, tap, timerfd}`. The ring state has a
+single owner, so there is nothing to lock. (The previous design needed four
+threads and two mutex-protected queues, because the PL half blocked on the
+daemon.)
 
-### Receive filter
+The timer ticks at 1 ms while the port is RUNNING, 100 ms otherwise. It
+covers the two things the interrupt cannot: a transmit the guest queued
+without ringing PDMD, and retrying a receive that stalled on a full ring.
 
-A real DEUNA passes all broadcast; on a modern LAN that buries the guest's
-6-entry receive ring in ARP-for-other-hosts, mDNS and SSDP. So: unicast to us
-always; broadcast only for ARP targeting the guest's own IP, which is learned
-by snooping the guest's transmits (fail-open until known, so the guest can
-always be resolved in the first place). `/status` reports `rx_acc_unicast`,
-`rx_acc_bcast`, `rx_drop_bcast`, `rx_drop_other`, `rx_drop_qfull`, `tx_enq`,
-`tx_written`, `tx_drop_qfull` and the learned `guest_ip`.
+### Receive filter and back-pressure
+
+The filter is a real DEUNA's: the station address (which the guest programs
+with `FC_WPA` - DECnet always does), broadcast, the multicast list the guest
+loads with `FC_WMAL`, and the promiscuous/all-multicast bits of `FC_WMODE`.
+The previous design could not see any of those - none of those commands
+reached the port at all - so it had to guess all three from snooped traffic.
+`-F` disables the filter entirely as a diagnostic.
+
+**Back-pressure is the thing to understand here.** A frame is delivered only
+into descriptors the guest actually owns, and only when enough are free to
+hold all of it; otherwise it stays at the head of a 256-deep queue and
+`stall` rises. That replaces the old behaviour, where an unavailable
+descriptor meant the frame was destroyed inside the microcode with nothing
+anywhere to show for it. So in `/status`: a climbing `stall` means the guest
+is slow and the queue is absorbing it; `drops.rxq` only moves once that
+queue is genuinely full.
 
 ## Web front panel
 
@@ -101,26 +106,21 @@ the counters the daemon already keeps:
 * **TU58 / DECtape II** - only when `tu58fs` is running; see below.
 * **DEUNA / XU0** - RUN, DMA, XMIT, RECV, CARRIER and DROP lamps, log-scaled
   frame-rate meters, the station-address plate (MAC, tap device, the guest
-  IP learned by snooping, PCSR0 in octal) and the frame/byte/drop counters.
+  IP snooped from its transmits, the port state) and the frame/byte/flow
+  counters.
 
-  **RUN means the guest is driving the device**, not that xu0 is powered.
-  It follows `run_start` (RUNSTATS), which only advances when the microcode
-  runs a DMA cycle for a driver - and `run_idle_ms`, how long since it last
-  moved. It deliberately does *not* follow the heartbeat: HEARTBEAT
-  free-runs in xu0's own clock domain whenever the fabric is up, so a lamp
-  driven from it sits lit next to `run_start = 0`, which is precisely the
-  state worth seeing. The rack header spells the same thing out - `no driver
-  started`, `driver quiet`, or `driver active`.
+  **RUN means the guest is driving the device**, not that the fabric is
+  powered. It follows PCSR1's own state nibble: `RUNNING` means the guest's
+  driver has issued START and the rings are live. That is a direct statement
+  rather than an inference - the lamp previously followed the free-running
+  heartbeat (lit whenever the fabric was up, including while the receive ring
+  overflowed) and then a DMA run counter. The rack header spells out the same
+  thing: `port ready · no driver started`, `rings not programmed`, or
+  `port running · driver active`.
 
-  This matters for reading `RX Q FULL`. Nothing pops the receive ring except
-  `serve_net()`, which only runs when the core raises a request. With no
-  guest driver the 32-entry queue fills once and stays full, and every frame
-  the filter admits after that lands on `rx_drop_qfull` - so a steadily
-  climbing count there, alongside `no driver started`, means frames are
-  arriving for a guest that isn't listening, not that anything is broken.
-  (The filter admits broadcast at all in that state because `guest_ip` is
-  only learned by snooping the guest's own transmits, and it fails open
-  until it knows - see the receive-filter section above.)
+  `RING STALLS` is the number to watch: frames that had to wait for the guest
+  to free a descriptor. A climbing stall count with `RX DROPPED` flat means
+  back-pressure is absorbing a slow guest, which is working as intended.
 * **Console strip** - a 16-lamp register showing the last sector address in
   octal, plus LINK/DISK/NET/ERR.
 * **Event log** - mounts, unmounts, resets and I/O errors as they happen.

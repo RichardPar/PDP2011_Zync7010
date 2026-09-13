@@ -86,6 +86,18 @@ entity mmu is
       sr0out_debug : out std_logic_vector(15 downto 0);
       have_odd_abort : out integer range 0 to 255;
 
+-- Read-only tap on the UNIBUS map, for xusoft.vhd / the software DEUNA in
+-- pdp11-hostd. A bus master's 18-bit address is translated here (see bus_addr
+-- below: ubmo[addr(17:13)] + addr(12:0)) whenever MMR3<5> is set, which
+-- 2.11BSD does on an 11/70. A device implemented in the PL gets that for
+-- free; one implemented on the PS, reaching guest memory directly, has to do
+-- the same translation itself - and therefore has to be able to see these
+-- registers. Purely combinational and read-only: nothing here can affect the
+-- mapping the CPU and the PL bus masters actually use.
+      ubm_index : in std_logic_vector(4 downto 0) := "00000";
+      ubm_data : out std_logic_vector(21 downto 0);
+      ubm_enable : out std_logic;
+
       psw : in std_logic_vector(15 downto 0);
       id : in std_logic;
       reset : in std_logic;
@@ -863,6 +875,7 @@ begin
       else sr1;
 
    sr3out(5) <= sr3(5) when have_ubm = 1 else '0';
+   ubm_enable <= sr3(5) when have_ubm = 1 else '0';
    sr3out(4) <= sr3(4) when have_mmu22 = 1 else '0';
    sr3out(3) <= sr3(3) when have_csm = 1 else '0';
    sr3out(2) <= sr3(2) when have_id = 1 else '0';
@@ -1163,6 +1176,11 @@ sr0out_debug <= sr0;
       ubmo(7 downto 1) <= ubmb0(conv_integer(ubmraddr));
       ubmo(15 downto 8) <= ubmb1(conv_integer(ubmraddr));
       ubmo(21 downto 16) <= ubmb2(conv_integer(ubmraddr));
+
+      ubm_data(0) <= '0';
+      ubm_data(7 downto 1) <= ubmb0(conv_integer(ubm_index));
+      ubm_data(15 downto 8) <= ubmb1(conv_integer(ubm_index));
+      ubm_data(21 downto 16) <= ubmb2(conv_integer(ubm_index));
    end process;
 
    process(ppraddr, par1_00, par1_01, par1_11)

@@ -122,7 +122,7 @@
         <div class="plate-row"><label>STATION ADDRESS</label><b id="n-mac">--</b></div>
         <div class="plate-row"><label>HOST INTERFACE</label><b id="n-if">--</b></div>
         <div class="plate-row"><label>GUEST IP</label><b id="n-ip">--</b></div>
-        <div class="plate-row"><label>PCSR0</label><b id="n-pcsr">--</b></div>
+        <div class="plate-row"><label>PORT STATE</label><b id="n-state">--</b></div>
       </div>
 
       <!-- one readout, one set of columns: the drop counts used to be a
@@ -132,11 +132,11 @@
           <tr><th></th><th>FRAMES</th><th>BYTES</th><th>FRAMES/S</th></tr>
           <tr><td>XMIT</td><td id="n-txf">0</td><td id="n-txb">0</td><td id="n-txr">0</td></tr>
           <tr><td>RECV</td><td id="n-rxf">0</td><td id="n-rxb">0</td><td id="n-rxr">0</td></tr>
-          <tr class="subhead"><td colspan="4">DROPPED</td></tr>
-          <tr><td>BROADCAST</td><td id="n-dbc">0</td>
-              <td class="lbl">RX Q FULL</td><td id="n-drxq">0</td></tr>
-          <tr><td>NOT FOR US</td><td id="n-doth">0</td>
-              <td class="lbl">TX Q FULL</td><td id="n-dtxq">0</td></tr>
+          <tr class="subhead"><td colspan="4">FLOW</td></tr>
+          <tr><td>RX QUEUED</td><td id="n-rxq">0</td>
+              <td class="lbl">RING STALLS</td><td id="n-stall">0</td></tr>
+          <tr><td>RX DROPPED</td><td id="n-drxq">0</td>
+              <td class="lbl">TX DROPPED</td><td id="n-dtxq">0</td></tr>
         </table>
       </div>
     </div>

@@ -22,7 +22,7 @@
 #   ./deploy_to_board.sh [user@]host [boot-partition-mountpoint]
 #
 # Example:
-#   ./deploy_to_board.sh petalinux@192.168.10.192
+#   ./deploy_to_board.sh petalinux@192.168.10.185
 
 set -euo pipefail
 

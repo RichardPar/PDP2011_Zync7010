@@ -108,3 +108,39 @@
 	};
 };
 
+
+/*
+ * XU port registers (xusoft.vhd, AXI-Lite slave at 0x43030000) UIO node for
+ * pdp11-hostd's SOFTWARE DEUNA - same node-splitting requirement as
+ * rh_disk_uio and net_uio above.
+ *
+ * This is the replacement for the net_uio/xuaxi path above, not an addition
+ * to it: exactly one of zynq_top.vhd's have_xu_net / have_xu_soft is 1 in any
+ * given bitstream, so only one of the two slaves actually answers. Both DT
+ * nodes are harmless when their slave is absent - pdp11-hostd treats a UIO
+ * device it cannot find as "this bitstream doesn't have that bridge" and
+ * carries on.
+ *
+ * The interrupts cell below is computed the same way net_uio's 0x22 was
+ * (concat port index -> IRQ_F2P[index], Zynq-7000 IRQ_F2P0 = GIC SPI 61, DT
+ * cell = SPI-32): this is In6 (the 7th xlconcat port, see 02_create_bd.tcl),
+ * so 61+6-32 = 0x23. net_uio's 0x22 has since been CONFIRMED correct against
+ * a live dtc dump, which validates the formula - but check this one the same
+ * way after the next rebuild + boot anyway, since it is the one gotcha every
+ * AXI bridge in this project has hit:
+ *   dtc -I fs -O dts /sys/firmware/devicetree/base -o /tmp/live.dts
+ *   grep -A10 'zynq_top@43000000' /tmp/live.dts
+ * and take the 4th 3-cell group of `interrupts` (after disk_irq, rh_disk_irq,
+ * net_irq).
+ */
+/ {
+	amba_pl {
+		xu_uio: xu_uio@43030000 {
+			compatible = "generic-uio";
+			reg = <0x43030000 0x10000>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 0x23 4>;
+			linux,uio-name = "pdp11xu";
+		};
+	};
+};

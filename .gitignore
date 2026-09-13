@@ -22,4 +22,5 @@ disks/*.img
 petalinux/meta-user/recipes-apps/pdp11-hostd/files/pdp11-hostd
 petalinux/meta-user/recipes-apps/pdp11-hostd/files/libhttpd.a
 petalinux/meta-user/recipes-apps/pdp11-hostd/files/httpd.o
+petalinux/meta-user/recipes-apps/pdp11-hostd/files/xu_deuna.o
 petalinux/meta-user/recipes-apps/pdp11-hostd/files/www_data.h
