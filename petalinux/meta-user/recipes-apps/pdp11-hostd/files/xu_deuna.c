@@ -371,8 +371,10 @@ volatile uint64_t           xu_last_tx_ms, xu_last_rx_ms;
 volatile unsigned long      xu_rxq_stall, xu_rxq_drop, xu_rxq_depth_max, xu_rxq_stale;
 volatile unsigned long      xu_flt_uni, xu_flt_bcast, xu_flt_mcast,
                             xu_drop_uni, xu_drop_mcast, xu_drop_other;
+volatile unsigned long      xu_drop_bcast;
 volatile unsigned long      xu_tx_drop, xu_pcei, xu_seri;
 int xu_filter_off = 0;
+int xu_narrow_bcast = 0;
 int xu_verbose = 0;
 
 static volatile int xu_stopping = 0;
@@ -763,7 +765,35 @@ static int xu_filter(const uint8_t *buf, int len)
 
     for (i = 0; i < xu.mac_count && i < XU_FILTER_MAX; i++) {
         if (memcmp(buf, xu.macs[i], 6) == 0) {
-            if (i == 1)      xu_flt_bcast++;    /* macs[1] is broadcast */
+            if (i == 1) {                       /* macs[1] is broadcast */
+                /* -B: a real DEUNA passes ALL broadcast, and by default so do
+                 * we. But on a modern LAN that is overwhelmingly traffic for
+                 * other hosts - measured on this segment, 86% of everything
+                 * the guest had to process - and each frame costs it one of
+                 * its handful of receive descriptors plus an interrupt its
+                 * slow CPU must service. That is the documented cause of
+                 * DECnet adjacencies flapping here. So this narrows broadcast
+                 * to what the guest can actually want: ARP asking about its
+                 * own address, and DEC's own protocols. Opt-in, because it is
+                 * a deliberate departure from what the hardware does. */
+                if (xu_narrow_bcast && len >= 14) {
+                    uint16_t et = (uint16_t)((buf[12] << 8) | buf[13]);
+                    int keep = 0;
+                    if (et == 0x0806) {                 /* ARP */
+                        uint32_t gip = xu_guest_ip;
+                        /* target protocol address sits at offset 38 */
+                        if (gip == 0 || len < 42 ||
+                            (((uint32_t)buf[38] << 24) | ((uint32_t)buf[39] << 16) |
+                             ((uint32_t)buf[40] << 8)  |  (uint32_t)buf[41]) == gip)
+                            keep = 1;                   /* fail open until known */
+                    } else if (et == 0x6003 || et == 0x6004 || et == 0x6002 ||
+                               et == 0x8038 || et < 0x0600) {
+                        keep = 1;                       /* DECnet, LAT, MOP, LAVC */
+                    }
+                    if (!keep) { xu_drop_bcast++; return 0; }
+                }
+                xu_flt_bcast++;
+            }
             else if (group)  xu_flt_mcast++;    /* a programmed group */
             else             xu_flt_uni++;      /* our station address */
             if (group && i != 1) {
@@ -1936,6 +1966,40 @@ void *xu_thread(void *arg)
  * Reporting
  * ------------------------------------------------------------------ */
 
+/* The XU-specific half of the web panel's JSON. Kept here rather than in
+ * pdp11-hostd.c because it is all port state - the address the guest
+ * programmed, the groups it joined, and what the filter is doing with them.
+ * Those are exactly the things that were invisible during bring-up: a panel
+ * that had shown "station address: ROM default" and "groups joined: none"
+ * would have made the lost-multicast-list failure obvious at a glance
+ * instead of taking an evening. */
+size_t xu_panel_json(char *b, size_t n)
+{
+    size_t o = 0;
+    int i;
+
+    o += (size_t)snprintf(b + o, n - o,
+        "\"wpa\":%s,\"mode\":%u,\"promisc\":%s,\"allmulti\":%s,\"groups\":[",
+        xu.wpa_seen ? "true" : "false", xu.mode,
+        xu.promiscuous ? "true" : "false",
+        xu.all_multicast ? "true" : "false");
+
+    for (i = 2; i < xu.mac_count && i < XU_FILTER_MAX && o < n - 32; i++)
+        o += (size_t)snprintf(b + o, n - o,
+            "%s\"%02x:%02x:%02x:%02x:%02x:%02x\"", i > 2 ? "," : "",
+            xu.macs[i][0], xu.macs[i][1], xu.macs[i][2],
+            xu.macs[i][3], xu.macs[i][4], xu.macs[i][5]);
+
+    o += (size_t)snprintf(b + o, n - o,
+        "],\"filter\":{\"uni\":%lu,\"bcast\":%lu,\"mcast\":%lu,"
+        "\"drop_uni\":%lu,\"drop_bcast\":%lu,\"drop_mcast\":%lu,"
+        "\"narrow\":%s}",
+        xu_flt_uni, xu_flt_bcast, xu_flt_mcast,
+        xu_drop_uni, xu_drop_bcast, xu_drop_mcast,
+        xu_narrow_bcast ? "true" : "false");
+    return o;
+}
+
 size_t xu_status_json(char *b, size_t n)
 {
     uint32_t hb = 0, status = 0, pcsr0 = 0, pcsr1 = 0;
@@ -1959,7 +2023,8 @@ size_t xu_status_json(char *b, size_t n)
         "\"rx_frames\":%lu,\"rx_bytes\":%llu,"
         "\"rxq\":{\"depth\":%d,\"max\":%lu,\"stall\":%lu,\"drop\":%lu,\"stale\":%lu},"
         "\"filter\":{\"uni\":%lu,\"bcast\":%lu,\"mcast\":%lu,"
-        "\"drop_uni\":%lu,\"drop_mcast\":%lu},"
+        "\"drop_uni\":%lu,\"drop_mcast\":%lu,\"drop_bcast\":%lu,"
+        "\"narrow_bcast\":%s},"
         "\"tx_drop\":%lu",
         xu.present ? "true" : "false", xu.ifname,
         xu_mac[0], xu_mac[1], xu_mac[2], xu_mac[3], xu_mac[4], xu_mac[5],
@@ -1973,5 +2038,6 @@ size_t xu_status_json(char *b, size_t n)
         xu_rx_frames, (unsigned long long)xu_rx_bytes,
         xu.rxq_count, xu_rxq_depth_max, xu_rxq_stall, xu_rxq_drop, xu_rxq_stale,
         xu_flt_uni, xu_flt_bcast, xu_flt_mcast, xu_drop_uni, xu_drop_mcast,
+        xu_drop_bcast, xu_narrow_bcast ? "true" : "false",
         xu_tx_drop);
 }

@@ -24,6 +24,17 @@ water mark 4 of 256, zero stalls, zero drops - and the loss was entirely
 above the driver. Under the old design that same condition destroyed frames
 inside the microcode with no counter anywhere.
 
+**DECnet works too** (2026-09-13). RSX brings its line up and the port does
+natively what the old design could not: `FC_WPA` sets the real Phase IV
+station address (`aa:00:04:00:9f:74`), and `FC_WMAL` programs the multicast
+list, so the old "learn the DECnet address by snooping transmits and accept
+two addresses at once" workaround is gone. On the wire:
+
+```
+TX 60 bytes  ab:00:00:03:00:00 <- aa:00:04:00:9f:74  type 6003   endnode hello out, every 15s
+RX 60 bytes  ab:00:00:04:00:00 <- aa:00:04:00:14:04  type 6003   router hello in
+```
+
 RTT is 10-30 ms, still dominated by the guest (see
 [Round-trip time](#round-trip-time-why-the-guest-always-says-16667-ms)).
 The console stays fully responsive under load, and the disks logged no errors
@@ -248,6 +259,36 @@ in mind:
 The cache is refreshed on every port command - which is exactly when 2.11BSD
 programs the map (init, ring format, start) - and on a 250 ms timer as
 insurance, rather than per frame.
+
+### Port state has to survive a daemon restart
+
+A restart of `pdp11-hostd` under a live guest loses every piece of port state
+the guest programmed. That is not recoverable by asking: raising USCI (the
+Unsolicited State Change Interrupt, which is exactly "my state changed without
+you asking, re-initialise me") does make the driver re-init, and it re-issues
+`FC_WRF`, `FC_WPA` and `FC_WMODE` - but **measured here, it does not re-issue
+`FC_WMAL`**.
+
+So the multicast list stays empty while everything else comes back, and DECnet
+fails in a way that is genuinely hard to read: hellos still go **out** to
+`AB-00-00-03-00-00`, the router's replies to `AB-00-00-04-00-00` are filtered
+away, and neither end sees an adjacency form. Nothing in the counters says
+"multicast list is empty".
+
+Hence `/srv/pdp11/xu_filter.conf`: the station address, multicast list and
+mode are written whenever the guest programs them, and restored when the
+daemon restarts under a still-RUNNING port. A guest that genuinely
+re-initialises overwrites it. The file can also be hand-seeded to recover a
+session without touching the guest.
+
+Two related conveniences, both earned the hard way during that bring-up:
+`NORESET=1 ./scripts/deploy_pdp11_hostd.sh` restarts the daemon without
+pulsing the PDP-11 reset (otherwise every deploy destroys the session you are
+trying to watch), and the daemon logs its own wire traffic - first frames each
+way, every distinct multicast group accepted or dropped, per-category filter
+counters, and a transmit-ring dump on a PDMD that finds nothing to send.
+**tcpdump does not work on this board**, so that logging is the only wire
+visibility there is.
 
 ### The memory window, and why `memcpy()` is banned on it
 

@@ -106,7 +106,7 @@
     <div class="deuna" id="deuna">
       <div class="deuna-lamps">
         <div class="lamp" data-lamp="n-run"  data-color="green"><i></i><span class="txt off">RUN</span><span class="txt on">RUN</span></div>
-        <div class="lamp" data-lamp="n-dma"  data-color="white"><i></i><span class="txt off">DMA</span><span class="txt on">DMA</span></div>
+        <div class="lamp" data-lamp="n-rings" data-color="white"><i></i><span class="txt off">RINGS</span><span class="txt on">RINGS</span></div>
         <div class="lamp" data-lamp="n-xmit" data-color="amber"><i></i><span class="txt off">XMIT</span><span class="txt on">XMIT</span></div>
         <div class="lamp" data-lamp="n-recv" data-color="green"><i></i><span class="txt off">RECV</span><span class="txt on">RECV</span></div>
         <div class="lamp" data-lamp="n-carr" data-color="green"><i></i><span class="txt off">CARRIER</span><span class="txt on">CARRIER</span></div>
@@ -118,26 +118,72 @@
         <div class="meter"><div class="bars" id="bars-rx"></div><label>RECV</label></div>
       </div>
 
-      <div class="deuna-plate">
+<div class="deuna-plate">
         <div class="plate-row"><label>STATION ADDRESS</label><b id="n-mac">--</b></div>
+        <!-- whether that address is the ROM default or one the guest set with
+             FC_WPA. DECnet always rewrites it, so "ROM default" on a DECnet
+             node means the port was never programmed - which is precisely the
+             state that used to be invisible. -->
+        <div class="plate-row"><label>ADDRESS SOURCE</label><b id="n-src">--</b></div>
+        <div class="plate-row wrap"><label>GROUPS JOINED</label><b id="n-groups">--</b></div>
         <div class="plate-row"><label>HOST INTERFACE</label><b id="n-if">--</b></div>
         <div class="plate-row"><label>GUEST IP</label><b id="n-ip">--</b></div>
         <div class="plate-row"><label>PORT STATE</label><b id="n-state">--</b></div>
       </div>
 
-      <!-- one readout, one set of columns: the drop counts used to be a
-           prose sentence underneath, which read nothing like the rows above -->
+      <!-- Three blocks, three shapes, because they are three different kinds
+           of data. Traffic really is a numeric table (three columns of
+           magnitudes). Flow is a set of independent label/value pairs. The
+           filter is a 2x3 matrix of accepted-vs-dropped by address kind.
+           Forcing all three through one four-column table - which is what
+           this was - made every block read like a compromise. -->
+      <!-- Three counter blocks of equal weight across the foot of the panel,
+           all with the same heading treatment and the same number of rows.
+           They used to be stacked in a single tall right-hand column, which
+           left the panel badly lopsided and made the last block look tacked
+           on rather than part of the instrument. -->
       <div class="deuna-counters">
-        <table>
-          <tr><th></th><th>FRAMES</th><th>BYTES</th><th>FRAMES/S</th></tr>
-          <tr><td>XMIT</td><td id="n-txf">0</td><td id="n-txb">0</td><td id="n-txr">0</td></tr>
-          <tr><td>RECV</td><td id="n-rxf">0</td><td id="n-rxb">0</td><td id="n-rxr">0</td></tr>
-          <tr class="subhead"><td colspan="4">FLOW</td></tr>
-          <tr><td>RX QUEUED</td><td id="n-rxq">0</td>
-              <td class="lbl">RING STALLS</td><td id="n-stall">0</td></tr>
-          <tr><td>RX DROPPED</td><td id="n-drxq">0</td>
-              <td class="lbl">TX DROPPED</td><td id="n-dtxq">0</td></tr>
-        </table>
+        <div class="statblock">
+          <h4>TRAFFIC</h4>
+          <table class="traffic">
+            <tr><th></th><th>FRAMES</th><th>BYTES</th><th>PER SEC</th></tr>
+            <tr><td>XMIT</td><td id="n-txf">0</td><td id="n-txb">0</td><td id="n-txr">0</td></tr>
+            <tr><td>RECV</td><td id="n-rxf">0</td><td id="n-rxb">0</td><td id="n-rxr">0</td></tr>
+          </table>
+        </div>
+
+        <!-- Back-pressure. RING STALLS is the number that matters: frames
+             that had to WAIT for the guest to free a descriptor. The old
+             design destroyed those frames with no counter anywhere, so a
+             rising stall count against flat drops is the rewrite working. -->
+        <div class="statblock">
+          <h4>FLOW</h4>
+          <!-- Four numbers, not six. RX QUEUED was the instantaneous depth,
+               which is 0 almost every time you look at it and is subsumed by
+               QUEUE HIGH; AGED OUT is a receive loss like any other and is
+               now counted in RX DROPPED. Both splits are still in /status
+               for when they matter. -->
+          <div class="pairs">
+            <div><span>RING STALLS</span><b id="n-stall">0</b></div>
+            <div><span>QUEUE HIGH</span><b id="n-rxqmax">0</b></div>
+            <div><span>RX DROPPED</span><b id="n-drxq">0</b></div>
+            <div><span>TX DROPPED</span><b id="n-dtxq">0</b></div>
+          </div>
+        </div>
+
+        <!-- What the address filter is doing, as the matrix it actually is.
+             On a busy LAN broadcast is most of what the guest's few receive
+             descriptors carry; seeing that split is how you decide whether
+             to run with -B. -->
+        <div class="statblock">
+          <h4>ADDRESS FILTER <span id="n-fmode"></span></h4>
+          <table class="matrix">
+            <tr><th></th><th>PASSED</th><th>DROPPED</th></tr>
+            <tr><td>UNICAST</td>  <td id="n-fu">0</td><td id="n-du">0</td></tr>
+            <tr><td>BROADCAST</td><td id="n-fb">0</td><td id="n-db">0</td></tr>
+            <tr><td>GROUPS</td>   <td id="n-fm">0</td><td id="n-dm">0</td></tr>
+          </table>
+        </div>
       </div>
     </div>
   </section>

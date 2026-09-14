@@ -35,6 +35,8 @@
  *                only - see persistent config below)
  *   -R <img>     initial image for the RH0 (RP06/DB0) drive (seed only)
  *   -i <ifname>  tap device name for the network port (default tap0)
+ *   -B           narrow accepted broadcast (see xu_deuna.c) - use if the
+ *                guest's receive ring is being buried in LAN broadcast
  *   -v           log every disk block request with a hex dump of the
  *                first words, and every network TX/RX with byte counts
  *   -p <port>    REST API port (default 8080, 0 disables) - swap disk
@@ -849,6 +851,8 @@ static void build_panel_json(char *b, size_t n)
          * sat lit while the receive ring overflowed - see the driverState()
          * comment in www/panel.js. */
         uint32_t ip = xu_guest_ip;
+        char xubuf[512];
+        xu_panel_json(xubuf, sizeof(xubuf));
         PJ(
             "],\"net\":{\"present\":%s,\"if\":\"%s\","
             "\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ip\":\"%u.%u.%u.%u\","
@@ -856,8 +860,8 @@ static void build_panel_json(char *b, size_t n)
             "\"state\":%d,\"rings\":%s,\"rxq\":%d,"
             "\"tx_frames\":%lu,\"tx_bytes\":%llu,\"tx_pps\":%.1f,\"tx_idle_ms\":%lld,"
             "\"rx_frames\":%lu,\"rx_bytes\":%llu,\"rx_pps\":%.1f,\"rx_idle_ms\":%lld,"
-            "\"stall\":%lu,"
-            "\"drops\":{\"rxq\":%lu,\"tx\":%lu}}",
+            "\"stall\":%lu,\"rxq_max\":%lu,\"stale\":%lu,"
+            "\"drops\":{\"rxq\":%lu,\"tx\":%lu},%s}",
             xu_present() ? "true" : "false", xu_tapname(),
             xu_mac[0], xu_mac[1], xu_mac[2], xu_mac[3], xu_mac[4], xu_mac[5],
             (ip >> 24) & 0xff, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff,
@@ -868,8 +872,8 @@ static void build_panel_json(char *b, size_t n)
             age_ms(xu_last_tx_ms),
             xu_rx_frames, (unsigned long long)xu_rx_bytes, g_rx_pps,
             age_ms(xu_last_rx_ms),
-            xu_rxq_stall,
-            xu_rxq_drop, xu_tx_drop);
+            xu_rxq_stall, xu_rxq_depth_max, xu_rxq_stale,
+            xu_rxq_drop, xu_tx_drop, xubuf);
     }
 
     /* tu58fs's own status object, passed through untouched - see the TU58
@@ -1554,6 +1558,11 @@ int main(int argc, char **argv)
         "  -F          disable the RX address filter - deliver every frame\n"
         "              off tap0 to the guest (diagnostic; floods it with\n"
         "              LAN broadcast/multicast)\n"
+        "  -B          narrow accepted BROADCAST to ARP for the guest's own\n"
+        "              address plus DEC protocols, instead of passing all of\n"
+        "              it the way real hardware does. On a busy LAN broadcast\n"
+        "              is most of what the guest's few receive descriptors\n"
+        "              carry, which is what makes DECnet adjacencies flap.\n"
         "  -p <port>   web panel + REST API port (default 8080; 0 to disable)\n"
         "  -D <dir>    directory that GET /images lists (default /srv/pdp11)\n"
         "  -W <dir>    serve the panel's assets from <dir> instead of the\n"
@@ -1572,6 +1581,7 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0) verbose = 1;
         else if (strcmp(argv[i], "-F") == 0) xu_filter_off = 1;
+        else if (strcmp(argv[i], "-B") == 0) xu_narrow_bcast = 1;
         else if (strcmp(argv[i], "-s") == 0) swap = 1;
         else if (strcmp(argv[i], "-r") == 0) do_reset = 1;
         else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) logpath = argv[++i];
@@ -1604,6 +1614,9 @@ int main(int argc, char **argv)
     if (xu_filter_off)
         log_msg("XU: -F given: RX address filter DISABLED - every frame on "
                 "%s goes to the guest", xu_ifname);
+    if (xu_narrow_bcast)
+        log_msg("XU: -B given: broadcast narrowed to ARP-for-the-guest and DEC "
+                "protocols (real hardware would pass all broadcast)");
 
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);

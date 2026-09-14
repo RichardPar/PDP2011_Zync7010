@@ -70,6 +70,48 @@ The timer ticks at 1 ms while the port is RUNNING, 100 ms otherwise. It
 covers the two things the interrupt cannot: a transmit the guest queued
 without ringing PDMD, and retrying a receive that stalled on a full ring.
 
+### Port state across a daemon restart
+
+Restarting the daemon under a live guest loses every piece of port state the
+guest programmed, and the guest will **not** simply re-send it. The port
+raises USCI (the Unsolicited State Change Interrupt - "my state changed
+without you asking, re-initialise me"), and the driver does re-init: it
+re-issues `FC_WRF`, `FC_WPA` and `FC_WMODE`. But measured on hardware it does
+**not** re-issue `FC_WMAL`, so the multicast list stays empty.
+
+That failure is nasty to read, because it is one-sided and silent: DECnet
+hellos still go **out** to `AB-00-00-03-00-00`, the router's replies to
+`AB-00-00-04-00-00` are filtered away, and neither end forms an adjacency.
+No counter says "the multicast list is empty".
+
+So the station address, multicast list and mode are persisted to
+`/srv/pdp11/xu_filter.conf` whenever the guest programs them, and restored
+when the daemon restarts while the port is still RUNNING. A guest that
+genuinely re-initialises overwrites it. The file is plain text and can be
+hand-seeded to recover a session without touching the guest:
+
+```
+mode 6145
+station aa:00:04:00:9f:74
+mcast ab:00:00:01:00:00
+mcast ab:00:00:04:00:00
+```
+
+### Iterating on the port
+
+`NORESET=1 ./scripts/deploy_pdp11_hostd.sh` restarts the daemon **without**
+pulsing the PDP-11 reset. Use it whenever the guest is live - the default
+path resets the PDP-11, which is right at boot and destroys exactly the
+session you are trying to watch otherwise.
+
+**tcpdump does not work on this board**, so the daemon logs its own wire
+visibility instead: the first frames each way with addresses and ethertype,
+every distinct multicast group accepted or dropped (once each), per-category
+filter counters in `/status`, and a transmit-ring dump when a PDMD finds
+nothing to send. All bounded, so none of it can flood the log. That logging
+is what localised both the UNIBUS-map defect and the lost multicast list -
+keep it.
+
 ### Receive filter and back-pressure
 
 The filter is a real DEUNA's: the station address (which the guest programs
@@ -104,10 +146,27 @@ the counters the daemon already keeps:
 * **RH11 / RP06** - the same, one drive (DB0), on RP06 geometry (418
   sectors/cylinder, 815 cylinders) instead of RL02's.
 * **TU58 / DECtape II** - only when `tu58fs` is running; see below.
-* **DEUNA / XU0** - RUN, DMA, XMIT, RECV, CARRIER and DROP lamps, log-scaled
-  frame-rate meters, the station-address plate (MAC, tap device, the guest
-  IP snooped from its transmits, the port state) and the frame/byte/flow
-  counters.
+* **DEUNA / XU0** - RUN, RINGS, XMIT, RECV, CARRIER and DROP lamps, log-scaled
+  frame-rate meters, the station-address plate and the frame/byte/flow
+  counters. (The lamp was "DMA" under the old design; there is no DMA engine
+  any more, so it follows whether the guest has programmed the descriptor
+  rings.)
+
+  The plate carries the two rows that make a dead port obvious at a glance,
+  both of which were invisible during bring-up and cost an evening:
+  **ADDRESS SOURCE** - "set by guest (FC_WPA)" or "ROM default", where a
+  DECnet node still showing the ROM default has never been programmed - and
+  **GROUPS JOINED**, the multicast list the guest actually asked for. An
+  empty group list on a DECnet node is exactly the state in which hellos go
+  out and nothing comes back.
+
+  The counters carry a FLOW block (queued, high water, ring stalls, aged out,
+  dropped) and an ADDRESS FILTER block (accepted to-us/broadcast/group,
+  dropped not-ours/broadcast/group, and whether `-B` is narrowing broadcast).
+  **RING STALLS is the number to watch**: frames that had to wait for the
+  guest to free a descriptor. A stall is not a loss - it deliberately does
+  not light DROP - so a rising stall count against flat drops is
+  back-pressure doing its job.
 
   **RUN means the guest is driving the device**, not that the fabric is
   powered. It follows PCSR1's own state nibble: `RUNNING` means the guest's

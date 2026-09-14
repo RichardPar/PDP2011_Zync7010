@@ -471,13 +471,15 @@ function updateNet(n) {
 
   lampSet(lampIn(document, 'n-run'), st.run);
   lampSet(lampIn(document, 'n-carr'), n.present && !!n.if);
-  lampSet(lampIn(document, 'n-dma'),  n.present && n.rings);
+  lampSet(lampIn(document, 'n-rings'), n.present && n.rings);
 
   if (netPrev) {
     const dtx = n.tx_frames - netPrev.tx_frames;
     const drx = n.rx_frames - netPrev.rx_frames;
     const ddr = (n.drops.rxq + n.drops.tx) -
                 (netPrev.drops.rxq + netPrev.drops.tx);
+    /* A stall is not a drop - nothing was lost, the guest was just slow - so
+     * it must not light the DROP lamp. It gets its own counter instead. */
     if (dtx) { lampBump(lampIn(document, 'n-xmit'), 1); lampBump(netLamp, 0.7); }
     if (drx) { lampBump(lampIn(document, 'n-recv'), 1); lampBump(netLamp, 0.7); }
     if (ddr) lampBump(lampIn(document, 'n-drop'), 0.8);
@@ -491,15 +493,38 @@ function updateNet(n) {
   $('#n-if').textContent    = n.if + (n.present ? '' : ' (idle)');
   $('#n-ip').textContent    = (n.ip && n.ip !== '0.0.0.0') ? n.ip : 'not learned yet';
   $('#n-state').textContent = stateName(n.state) + (n.rings ? ' · rings up' : '');
+
+  /* The address the port answers to, and where it came from. A DECnet node
+     showing "ROM default" has not been programmed - that is the failure this
+     row exists to make obvious. */
+  $('#n-src').textContent = n.wpa ? 'set by guest (FC_WPA)' : 'ROM default';
+  const g = n.groups || [];
+  $('#n-groups').textContent =
+      n.promisc  ? 'ALL (promiscuous)' :
+      n.allmulti ? 'ALL multicast' :
+      g.length   ? g.join('  ') : 'none';
+
+  $('#n-rxqmax').textContent = n.rxq_max;
+
+  const f = n.filter || {};
+  $('#n-fmode').textContent = f.narrow ? '— NARROWED (-B)' : '';
+  $('#n-fu').textContent = f.uni;
+  $('#n-fb').textContent = f.bcast;
+  $('#n-fm').textContent = f.mcast;
+  $('#n-du').textContent = f.drop_uni;
+  $('#n-db').textContent = f.drop_bcast;
+  $('#n-dm').textContent = f.drop_mcast;
   $('#n-txf').textContent   = n.tx_frames;
   $('#n-txb').textContent   = bytes(n.tx_bytes);
   $('#n-txr').textContent   = n.tx_pps.toFixed(1);
   $('#n-rxf').textContent   = n.rx_frames;
   $('#n-rxb').textContent   = bytes(n.rx_bytes);
   $('#n-rxr').textContent   = n.rx_pps.toFixed(1);
-  $('#n-rxq').textContent   = n.rxq;
   $('#n-stall').textContent = n.stall;
-  $('#n-drxq').textContent  = n.drops.rxq;
+  /* A receive frame we could not deliver is lost whether the queue was full
+     or it simply went stale waiting - one number on the panel, both still
+     broken out in /status. */
+  $('#n-drxq').textContent  = n.drops.rxq + n.stale;
   $('#n-dtxq').textContent  = n.drops.tx;
 }
 

@@ -44,6 +44,11 @@ int xu_present(void);
  * build_status_json(). Returns bytes written. */
 size_t xu_status_json(char *b, size_t n);
 
+/* The XU-specific half of the web panel's JSON: the address the guest
+ * programmed, the multicast groups it joined, and the filter's tallies.
+ * Emitted as bare "key":value pairs, no surrounding braces. */
+size_t xu_panel_json(char *b, size_t n);
+
 /* Small accessors the web front panel's own JSON needs. The panel used to
  * read xuaxi.vhd's DMA-engine diagnostics directly (FSM state, srdy, run
  * counters, the embedded cpu0's instruction-fetch count); none of those
@@ -92,12 +97,21 @@ extern volatile unsigned long xu_rxq_stale;
  * seeing traffic" is not answerable without them. */
 extern volatile unsigned long xu_flt_uni, xu_flt_bcast, xu_flt_mcast,
                               xu_drop_uni, xu_drop_mcast, xu_drop_other;
+extern volatile unsigned long xu_drop_bcast;
 extern volatile unsigned long xu_tx_drop, xu_pcei, xu_seri;
 
 /* -F: hand the guest every frame off tap0, bypassing the address filter.
  * Purely a diagnostic - answers "is the filter what is stopping this
  * traffic?" without a rebuild. */
 extern int xu_filter_off;
+
+/* -B: narrow accepted broadcast to ARP asking about the guest's own address
+ * plus DEC's own protocols, instead of passing all of it the way real
+ * hardware does. Opt-in. On a busy LAN broadcast is the overwhelming majority
+ * of what a guest with a handful of receive descriptors has to chew through
+ * (86% measured on this segment), which is the documented cause of DECnet
+ * adjacencies flapping here. */
+extern int xu_narrow_bcast;
 
 /* -v: verbose per-frame logging, shared with the rest of the daemon. */
 extern int xu_verbose;
