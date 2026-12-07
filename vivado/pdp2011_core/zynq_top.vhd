@@ -183,6 +183,31 @@ entity zynq_top is
       net_s_axi_rready  : in  std_logic;
       net_irq           : out std_logic;
 
+      -- xusoft (software DEUNA) AXI-Lite slave + irq, active when
+      -- have_xu_soft (below) is 1. Separate address/irq from net_s_axi above
+      -- so both designs stay wired and buildable at once; only the two
+      -- constants pick which one is actually present in a given bitstream.
+      xu_s_axi_aclk    : in  std_logic;
+      xu_s_axi_aresetn : in  std_logic;
+      xu_s_axi_awaddr  : in  std_logic_vector(15 downto 0);
+      xu_s_axi_awvalid : in  std_logic;
+      xu_s_axi_awready : out std_logic;
+      xu_s_axi_wdata   : in  std_logic_vector(31 downto 0);
+      xu_s_axi_wstrb   : in  std_logic_vector(3 downto 0);
+      xu_s_axi_wvalid  : in  std_logic;
+      xu_s_axi_wready  : out std_logic;
+      xu_s_axi_bresp   : out std_logic_vector(1 downto 0);
+      xu_s_axi_bvalid  : out std_logic;
+      xu_s_axi_bready  : in  std_logic;
+      xu_s_axi_araddr  : in  std_logic_vector(15 downto 0);
+      xu_s_axi_arvalid : in  std_logic;
+      xu_s_axi_arready : out std_logic;
+      xu_s_axi_rdata   : out std_logic_vector(31 downto 0);
+      xu_s_axi_rresp   : out std_logic_vector(1 downto 0);
+      xu_s_axi_rvalid  : out std_logic;
+      xu_s_axi_rready  : in  std_logic;
+      xu_irq           : out std_logic;
+
       -- AXI4 master to PS DDR3 (through an AXI4->AXI3 protocol converter to
       -- S_AXI_HP0 at the BD level)
       m_axi_awaddr  : out std_logic_vector(31 downto 0);
@@ -235,7 +260,20 @@ architecture implementation of zynq_top is
    -- bisection history that found the fault tracks this flag, not the
    -- earlier flat 8-master topology - retesting since the bus topology
    -- has since changed).
-   constant have_xu_net : integer := 1;
+   constant have_xu_net : integer := 0;
+
+   -- XU as a SOFTWARE DEUNA: xusoft.vhd carries only the guest-facing PCSR0-3
+   -- port registers and the BR5 interrupt, and pdp11-hostd on the PS walks the
+   -- descriptor rings directly in the guest's own memory (PS DDR at
+   -- ddr_base). That replaces the whole embedded-PDP-11-plus-microcode engine
+   -- inside xu.vhd - see xusoft.vhd's header for the measurements that
+   -- motivated it.
+   --
+   -- have_xu_net and have_xu_soft select between the two designs and MUST NOT
+   -- both be 1: xu.vhd and xusoft.vhd decode the same unibus address
+   -- (o"774510") and would both answer it. Set have_xu_net := 1 and
+   -- have_xu_soft := 0 to fall back to the older ESP32-microcode bridge.
+   constant have_xu_soft : integer := 1;
 
    signal addr          : std_logic_vector(21 downto 0);
    signal dati          : std_logic_vector(15 downto 0);
@@ -385,6 +423,30 @@ begin
          net_s_axi_rvalid  => net_s_axi_rvalid,
          net_s_axi_rready  => net_s_axi_rready,
          net_irq           => net_irq,
+
+         -- XU as a software DEUNA: just the PCSR port registers, driven by
+         -- pdp11-hostd over AXI-Lite - see have_xu_soft above
+         have_xu_soft     => have_xu_soft,
+         xu_s_axi_aclk    => xu_s_axi_aclk,
+         xu_s_axi_aresetn => xu_s_axi_aresetn,
+         xu_s_axi_awaddr  => xu_s_axi_awaddr,
+         xu_s_axi_awvalid => xu_s_axi_awvalid,
+         xu_s_axi_awready => xu_s_axi_awready,
+         xu_s_axi_wdata   => xu_s_axi_wdata,
+         xu_s_axi_wstrb   => xu_s_axi_wstrb,
+         xu_s_axi_wvalid  => xu_s_axi_wvalid,
+         xu_s_axi_wready  => xu_s_axi_wready,
+         xu_s_axi_bresp   => xu_s_axi_bresp,
+         xu_s_axi_bvalid  => xu_s_axi_bvalid,
+         xu_s_axi_bready  => xu_s_axi_bready,
+         xu_s_axi_araddr  => xu_s_axi_araddr,
+         xu_s_axi_arvalid => xu_s_axi_arvalid,
+         xu_s_axi_arready => xu_s_axi_arready,
+         xu_s_axi_rdata   => xu_s_axi_rdata,
+         xu_s_axi_rresp   => xu_s_axi_rresp,
+         xu_s_axi_rvalid  => xu_s_axi_rvalid,
+         xu_s_axi_rready  => xu_s_axi_rready,
+         xu_irq           => xu_irq,
 
          bootrom => boot_pdp2011,  -- auto-boot: tries rk, rl, rp in that order.
                                 -- Was a known bug up to 2026-08-14: if RL0 wasn't

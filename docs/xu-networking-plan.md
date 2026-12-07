@@ -1,202 +1,347 @@
-# XU networking via a PS-side "virtual ESP32" bridge
+# XU networking: a software DEUNA on the Zynq PS
 
-*Design, bring-up, and the two bugs that had to be found. Working on hardware.*
+*Current design. The previous "virtual ESP32" bridge is kept below as
+history - it still builds, and its debugging notes are still the first thing
+to reach for if it is ever switched back on.*
 
-## Context
+## Status
 
-The project has twice attempted PDP-11 Ethernet by hand-writing a brand-new
-DEUNA command-dispatch FSM and descriptor-ring walker directly in `xu.vhd`
-(see memory `xu-ethernet-bridge`). Both attempts were abandoned after a long
-chain of RAM-inference/synthesis bugs, an LUT-budget overrun, and finally a
-guest-CPU IPL/PSW hang that was never root-caused; at the time of writing
-the repo had been reset back to `b5b2c27` with none of that code present.
+**Working on hardware, 2026-09-13.** 2.11BSD brings `de0` up and pings with
+**0% loss**, and the port's own counters say the bridge is no longer the
+limit:
 
-Investigating the **unmodified, currently-checked-in** `xu.vhd` found that it
-already contains a complete, working, upstream implementation of the DEUNA
-that was never used: a *second, embedded* PDP-11 core (`cpu0`/`mmu0`, its own
-`kl0` console + `kw0` line clock on a private local unibus) that runs real,
-pre-assembled DEUNA microcode (`xubr.mac` for the ENC424J600 variant,
-`xubw.mac` for the **ESP32** variant) from the upstream `pdp2011.sytse.net`
-distribution. That microcode is what actually implements PCSR0-3,
-GETPCBB/GETCMD/WRF/PDMD, and the descriptor rings — i.e. exactly the
-protocol the hand-written FSM was trying (and struggling) to reimplement
-from SIMH source. It had never been enabled (`have_xu`/`have_xu_esp` were
-unset in `zynq_top.vhd`) or wired to real pins — which is why both of the
-bugs found during bring-up had survived in the tree undetected.
+| test | result |
+|---|---|
+| 8 pings, 1/s | 8/8, 0% loss |
+| 100 pings at 20/s | 100/100, 0% loss |
+| 40 pings at 100/s | 40/40, 0% loss |
+| 200 pings at 1400 bytes, 100/s | 200/200, 0% loss, 2.48 s (~115 KB/s each way) |
+| 6 parallel streams, ~300/s aggregate | ~55% loss **in the guest** - port counters still `stall=0 drop=0` |
 
-The ESP32 variant's own hardware interface (`xubf.vhd`) is deliberately
-tiny: 3 host registers (**XF** xmit-from address, **RT** receive-to
-address — writing this arms/starts a transfer —, **RL** run length in
-bytes) plus an **SRDY** status bit, all local to `xu.vhd`'s private
-unibus (base `o"777000"`, invisible to the guest). One "run" DMAs `RL`
-bytes from PDP-11 memory at `XF` out, and simultaneously DMAs `RL` bytes
-in to `RT` — a full-duplex, fixed-shape byte shuttle, not a smart
-protocol engine. Confirmed directly in `xubw.mac` (`hdrlen=12`, magic
-`0xaa`/`0x55` on receive frames, `0xa0a0` on transmit frames — an exact
-match to the real ESP32 firmware's `app_spitask.c`).
+That last row is the point. At a rate the guest's own IP stack cannot sustain,
+the port still delivered **everything it was handed** - receive-queue high
+water mark 4 of 256, zero stalls, zero drops - and the loss was entirely
+above the driver. Under the old design that same condition destroyed frames
+inside the microcode with no counter anywhere.
 
-**The plan**: reuse the proven microcode and the `xubf` register contract
-completely unmodified, and replace only the *physical SPI-to-a-real-ESP32*
-half with a new AXI-Lite bridge exposing the identical XF/RT/RL/SRDY
-contract to a new Linux daemon on the Zynq PS, which reimplements
-`app_spitask.c`'s exact framing logic against a real Linux network
-interface (tap/bridge) instead of Wi-Fi. This is a much smaller, lower-risk
-surface than either previous attempt: no DEUNA protocol/ring-walk logic to
-get right in hardware or software — that already works, unmodified, inside
-the microcode — only a byte-buffer shuttle plus a header format we already
-know exactly (down to the CRC32).
+**DECnet works too** (2026-09-13). RSX brings its line up and the port does
+natively what the old design could not: `FC_WPA` sets the real Phase IV
+station address (`aa:00:04:00:9f:74`), and `FC_WMAL` programs the multicast
+list, so the old "learn the DECnet address by snooping transmits and accept
+two addresses at once" workaround is gone. On the wire:
 
-## Status: WORKING on hardware — 0% packet loss
+```
+TX 60 bytes  ab:00:00:03:00:00 <- aa:00:04:00:9f:74  type 6003   endnode hello out, every 15s
+RX 60 bytes  ab:00:00:04:00:00 <- aa:00:04:00:14:04  type 6003   router hello in
+```
 
-2.11BSD on the guest does `ifconfig de0 <ip> up` and pings across the
-bridge with **0% loss** (41/41). Disks are unaffected. See
-"[What it took: two bugs](#what-it-took-two-bugs)" below for the two real
-defects that had to be found first, and "[Diagnostic registers]
-(#diagnostic-registers)" for the instrumentation that found them — that
-instrumentation is still in the design and is the first thing to reach for
-if this ever regresses.
+RTT is 10-30 ms, still dominated by the guest (see
+[Round-trip time](#round-trip-time-why-the-guest-always-says-16667-ms)).
+The console stays fully responsive under load, and the disks logged no errors
+throughout - both explicit failure modes of the old design.
 
-The rest of this document is the original design writeup, and it held up:
-the architecture below was implemented exactly as described and did not need
-rethinking. Both bugs were in the *implementation* of it, not the design.
+One defect had to be found first: see
+[The UNIBUS map](#the-unibus-map-the-one-that-was-missed).
 
-The build/test steps this section used to list as outstanding (full
-`./build.sh` for `CONFIG_TUN` and the new BD slave/UIO node, a live `dtc`
-dump to fix the dtsi interrupt-cell placeholder, then guest testing) are all
-done — the interrupt cell was verified against a real `dtc` dump and is
-correct.
+## The problem with the previous design
+
+The bridge that worked before this (see [History](#history-the-virtual-esp32-bridge))
+kept upstream's architecture: a *second, embedded PDP-11* inside `xu.vhd`
+running real DEUNA microcode (`xubw.mac`), with `pdp11-hostd` impersonating
+an ESP32 on the far end of that microcode's byte-shuttle interface. It
+worked, and reached 0% loss on a quiet link - but it paid three times over,
+per *poll of the microcode's main loop*, not per packet:
+
+- a fixed **1530-byte DMA in each direction**, word at a time, on the gated
+  `cpuclk` (12.5 MHz at best - `ddr_mem.vhd`, `min_half_cycles = 4`): about
+  **370 us of bus time burnt whether or not a packet existed**;
+- a full **Linux UIO interrupt round-trip** inside that same poll, because
+  `xuaxi.vhd`'s run engine blocked in `s_wait_daemon` until the daemon
+  answered;
+- **one frame per direction per run**, which together with the above capped
+  the interface at roughly one frame each way per 500 us (the ~2000 runs/sec
+  the old code's comments record).
+
+And the loss was structural, not a tuning problem. `serve_net()` popped a
+frame off the tap queue and handed it over **blind**. If the guest's receive
+ring (2.11BSD's `NRCV` is 6) had no free descriptor, `xubw.mac` discarded the
+frame at `pktin` - `bit #100000,rdre+4 / beq 80$` - with **no error flag and
+no counter anywhere**. There was no back-pressure in the design at all, which
+is why the loss could only ever be characterised statistically and "fixed" by
+rebooting.
+
+## The observation
+
+**PDP-11 main memory is PS DDR.** It is a `no-map` reserved region at
+`0x1F800000` (`ddr_mem.vhd`'s `ddr_base`, `system-user.dtsi`'s `pdp11ram`
+node), reached from the fabric over S_AXI_HP0 - so Linux can simply `mmap`
+the guest's own memory.
+
+That means the ARM can *be* the DEUNA. And `xu.vhd` already splits exactly
+where it needs to: a guest-facing PCSR0-3 block plus BR5 interrupt FSM on one
+side, and the microcode engine reaching those same registers over a private
+local unibus on the other. **The ARM replaces `cpu0`** - same register
+contract, different CPU.
 
 ## Architecture
 
-**FPGA side**
-- `vivado/pdp2011_core/core/xuaxi.vhd` (new): same local-unibus host
-  register interface as `xubf.vhd` (base_addr, npr/npg, bus_*,
-  bus_master_*, `have_xu_esp`, XF/RT/RL/SRDY semantics) but with a plain
-  clk-domain DMA/run FSM instead of `xubf.vhd`'s dual-clock bit-banged SPI
-  shifter — no physical bit clock to match any more, so the whole transfer
-  is just word-at-a-time bus-master reads/writes into two buffers.
-  - **Actual AXI-Lite register map** (ended up simpler than first sketched
-    — one shared buffer-window address, direction picks the buffer, exactly
-    `sddisk.vhd`'s own `rsector`/`wsector` convention):
-    `0x0000-0x0C7F` buffer window (WRITE → `rx_buf`, READ → `tx_buf`,
-    index = `addr(11:2)`), `0x1000` STATUS, `0x1004` LEN, `0x1008` DONE.
-  - Two 800-word buffers (`tx_buf`/`rx_buf`), each strictly single-writer/
-    single-reader across the clock-domain boundary (the multi-driver and
-    RAM-inference lessons from `xu-ethernet-bridge` applied directly this
-    time, not rediscovered). Confirmed by a standalone out-of-context synth
-    check: `rx_buf` infers a real `RAMB18E1` unaided; `tx_buf` — same
-    2-port shape, but its read lands in `axi_rdata`, a register shared/
-    muxed with the STATUS/LEN reads (the same pattern `sddisk.vhd` itself
-    uses) — falls back to ~65 `RAM64M` distributed-RAM primitives instead.
-    A `ram_style="block"` attribute was tried and confirmed genuinely
-    infeasible for that specific shape ("trying to implement using
-    LUTRAM" in the synth log), not just unused. Left as distributed RAM
-    deliberately: measured cost is 474 LUTs / 2.7% of the xc7z010 for the
-    whole module — not worth a read-pipeline rework to chase.
-  - A proper 4-phase start/ack handshake for the daemon round-trip
-    (`run_req`/`run_done_lvl`, each 2-FF synchronised across the clock
-    domain) — the same shape as `sddisk.vhd`'s `read_start`/`read_done`,
-    *not* the toggle/`CMDEVT` scheme the abandoned attempt had to invent
-    from scratch (unnecessary here since this design started from the
-    already-proven disk-bridge idiom instead of bolting interrupts on
-    after the fact).
-  - One deliberate protocol simplification vs. a real SPI transaction: TX
-    and RX are sequenced (fill `tx_buf`, hand off, wait for the daemon's
-    DONE, only then DMA `rx_buf` into PDP-11 memory) rather than
-    simultaneous — invisible to the microcode, since `rx_buf`'s content was
-    always independent of `tx_buf`'s on the real ESP32 too. Costs one AXI
-    round-trip of latency per run.
-- `xu.vhd`: `xubf0: xubf port map(...)` replaced with `xuaxi0: xuaxi port
-  map(...)`. Nothing else inside `xu.vhd` changed — `cpu0`, `mmu0`, `kl0`,
-  `kw0`, `xubw0` (the microcode ROM/RAM) are exactly as they were.
-  `net_s_axi_*`/`net_irq` threaded up through `xu.vhd` → `unibus.vhd` →
-  `zynq_top.vhd`, mirroring `rl_disk_s_axi_*`/`rh_disk_s_axi_*`. Confirmed
-  via a standalone synth check of the whole `xu` entity (real `cpu`/`mmu`/
-  `kl11`/`kw11l`/`xubr`/`xubw`/`xubl`/`xubm`/`xuaxi` submodules, not black
-  boxes): 0 errors, 2798 LUTs (15.9%), 6.5 block RAM tiles (10.8%). A
-  second check of the whole `unibus` entity (adding real `rl11`/`rh11`/
-  `rk11`/`csdr`/`dr11c`/`ibv11`/`mnc*`/`sddisk`/`cpuregs`) also came back 0
-  errors (the only critical warnings are pre-existing black-box stubs —
-  `cr11`, `m9312h*` — for files this project has never had, unrelated to
-  this change).
-- `zynq_top.vhd`: `constant have_xu_net : integer := 1;` drives
-  `have_xu => have_xu_net, have_xu_esp => have_xu_net` (leaves
-  `have_xu_enc` at 0) — flip to `0` and rebuild to cleanly fall back to no
-  networking without touching any wiring.
-- `vivado/scripts/02_create_bd.tcl`: `axi_interconn_gp0` NUM_MI 7→8 (new
-  M07), `uart_irq_concat` NUM_PORTS 5→6 (new In5), `zynq_top_0/net_s_axi`
-  wired to M07 + `net_irq` to concat In5, address assigned at
-  `0x43020000`/64K (next free slot after the disk bridges).
-- `system-user.dtsi`: new `net_uio@43020000` node (`linux,uio-name =
-  "pdp11net"`), same node-splitting requirement the RH11 bridge already
-  needed. Its `interrupts` cell (`<0 0x22 4>`) was computed the same way
-  `rh_disk_uio`'s `0x21` was derived (concat port index → `IRQ_F2P[index]` →
-  GIC SPI 61+index → DT cell SPI-32; this is concat index 5, so
-  61+5-32=0x22), and has since been **verified correct against a live `dtc`
-  dump on the board** (`interrupts = <0x00 0x22 0x04>`) — the one gotcha
-  every AXI bridge in this project has hit, checked rather than assumed.
+```
+guest 11/70 --unibus 774510, BR5 vec 120--+
+                                          |
+              xusoft.vhd: PCSR0-3 + interrupt FSM only
+              (lifted from xu.vhd; no cpu0, no microcode, no NPR)
+                                          |
+                        AXI-Lite 0x43030000 + irq (UIO "pdp11xu")
+                                          |
+              pdp11-hostd / xu_deuna.c: software DEUNA
+                    |                                    |
+        mmap /dev/mem 0x1F800000 (256 KB)        tap0 -- br0 -- eth0
+        = the guest's own memory, direct
+```
 
-**PS side**
-- **Update**: the standalone `pdp11-espd` daemon described below was
-  subsequently merged into `pdp11-hostd` (which also absorbed
-  `pdp11-diskd`) once RL/RH/net were consolidated behind one shared AXI-Lite
-  expansion bus - one process/binary/init-service for every PS-facing
-  device now, instead of two. The logic itself (register map, wire
-  framing, MAC bootstrap, tap/bridge setup) carried over unchanged into
-  `serve_net()`/`net_t` in `pdp11-hostd.c`; only the surrounding process
-  structure changed. The rest of this section is kept as originally
-  written (describing the code when it was still its own daemon) since the
-  protocol details are still accurate - just mentally substitute
-  `pdp11-hostd` for `pdp11-espd` throughout.
-- `petalinux/meta-user/recipes-apps/pdp11-espd/` (now removed, merged into
-  `pdp11-hostd/` - see above) originally mirrored `pdp11-diskd`'s Makefile/
-  init-script/`.bb` layout - no REST API or persistent config needed for
-  network. `pdp11-espd.c` ported `xuesp/main/app_spitask.c`'s exact wire
-  framing (fetched from the
-  upstream `pdp2011.sytse.net` distribution, extracted to a scratch dir):
-  `hdrlen=12`, RX-direction magic `0xaa 0x55` + sequence byte + queued-
-  count + big-endian length + 6-byte MAC, TX-direction magic `0xa0 0xa0` +
-  big-endian length (no MAC field, no +4 padding — that convention is
-  RX-only, confirmed by reading both `app_spitask.c` and `xubw.mac`), CRC32
-  appended to RX frames only (TX needs none — a Linux tap `write()` wants a
-  bare Ethernet frame, no FCS trailer, unlike `esp_wifi_internal_tx()`).
-  - **A subtlety only found by reading `xubw.mac` directly**: the
-    microcode's own "default physical address" (`dbia`/`dlaa`) is
-    zero-initialized in ROM and gets *latched from the RX header's MAC
-    field the first time it's ever non-zero* (`tst dbia` / `mov
-    #dlaa,r0` around line 125) — exactly mirroring `curr_wifi_mac` in
-    `app_spitask.c`. The guest driver then adopts this via its own
-    `FC_RDPHYAD` probe. So `pdp11-espd` must write a chosen MAC into
-    every RX header, every cycle, unconditionally — it's how the guest's
-    interface address gets set at all, not just informational. Uses
-    `08:00:2b:11:22:33` (DEC's real registered OUI), matching the earlier
-    from-scratch attempt's own choice.
-  - `open_tap()`/`setup_bridge()` reused verbatim from the abandoned
-    `pdp11-netd.c` (`backup/deuna-swring-attempt-2026-09-06`), DHCP-on-
-    `br0`-not-`eth0` fix included.
-  - The same MAC-address RX filter (own MAC or exact broadcast only,
-    nothing protocol-specific) the earlier attempt validated as correctly
-    scoped, ported verbatim with the same rationale.
-  - Interrupt-driven via the exact `write(uio,1)` + blocking `read(uio)`
-    idiom already proven in `pdp11-diskd.c`'s `serve_bus()` — deliberately
-    *not* the NAPI-style bounded-drain loop the earlier attempt needed,
-    since that was a fix for a specific regression (a fixed-timer-then-
-    interrupt-storm bug) that doesn't apply here; this design was
-    interrupt-driven from its first line.
-  - A second thread (`rx_thread`) blocks on `read(tap0)` and feeds a small
-    mutex-protected ring queue (depth 20, matching the real firmware's own
-    `xQueueCreate(20, ...)`) — mirrors the real ESP32 firmware's own
-    architecture (a receive callback filling a queue, decoupled from the
-    request-driven drain loop) rather than an inline non-blocking read.
-  - Registered in `petalinuxbsp.conf` (`IMAGE_INSTALL:append`), and
-    `CONFIG_TUN=y` added to `bsp.cfg` (missing by default — confirmed the
-    same failure the earlier attempt hit: `open /dev/net/tun: No such file
-    or directory`).
-  - Compiles cleanly with the host `gcc -Wall -Wextra -pthread` (only the
-    same class of benign warnings `pdp11-diskd.c` itself already has:
-    unchecked `system()` return values, a conservative `snprintf`
-    truncation warning). Since cross-compiled, deployed and run on the
-    board — see the status section at the top.
+The guest sees a bit-identical device: same CSR address, same vector, same BR
+level, same PCSR semantics. Nothing in 2.11BSD, RSX or DECnet changes.
+
+| | before | after |
+|---|---|---|
+| bus time per idle poll | ~370 us | none - there is no polling engine |
+| per-frame data movement | ~370 us gated DMA, stalling the guest via NPR | ~45 us of uncached `memcpy`-equivalent, no guest stall |
+| Linux round-trip | every poll (~2000/s) | only on a real port command |
+| RX with a full ring | frame silently destroyed | frame stays queued; `stall` counter rises |
+| `xu` in the fabric | 2798 LUTs (15.9%), 6.5 BRAM | `xusoft`: 131 LUTs, 353 FFs, 0 BRAM |
+
+**What will not change: `ping` still reports 16.667 ms.** That is the guest's
+own ~7.1 ms IP stack plus 2.11BSD's 60 Hz softclock quantisation - see
+[Round-trip time](#round-trip-time-why-the-guest-always-says-16667-ms) below,
+which still applies unaltered. What changes is throughput, loss, and the
+*bridge's* share of the latency (~500 us to ~50 us).
+
+## Two things the guest gains besides speed
+
+Neither was possible through the microcode:
+
+- **`FC_WPA` (write physical address) now works.** `xu.vhd` had no path for
+  it - the microcode only ever *latched* an address out of the `rx_buf`
+  header - so DECnet, which always rewrites the station address to its Phase
+  IV `AA-00-04-00-<lo>-<hi>` form, could not. `pdp11-hostd` had to guess the
+  guest's address from the source field of what it transmitted and then
+  accept two addresses at once. The port now simply receives on the address
+  the guest programs.
+- **`FC_WMAL` and `FC_WMODE` now work**, so the receive filter is the guest's
+  own multicast list plus its promiscuous/all-multicast mode bits, instead of
+  a hand-tuned guess at which DEC multicast groups DECnet needs (the guess
+  that was inverted for a week - see the `is_dec_multicast()` history and
+  memory `xu-bridge-mcast-inverted`).
+
+## FPGA side
+
+`vivado/pdp2011_core/core/xusoft.vhd` is `xu.vhd`'s PCSR process copied
+wholesale - interrupt FSM, guest-side read decode, guest-side write decode
+including its write-one-to-clear odd-byte path - with only the microcode half
+replaced by an AXI-Lite interface. There is no `npr`/`bus_master_*` at all,
+so the port never arbitrates for the unibus and the guest CPU is no longer
+stalled while packets move.
+
+AXI-Lite map at `0x43030000` (expansion interconnect M03, irq concat `In6`,
+UIO name `pdp11xu`):
+
+| Offset | Dir | Contents |
+|---|---|---|
+| `0x00` | R | PCSR0 as the microcode saw it (includes `rset`/`pcmw`) |
+| `0x04` | R | PCSR1 |
+| `0x08` / `0x0C` | R | PCSR2 / PCSR3 - the PCB base |
+| `0x10` | W | CMD: `op(19:16)` + payload. 1 SET_EVENTS, 4 CLR_EVENTS, 2 CLR_FLAGS, 3 SET_PCSR1 |
+| `0x1C` | R | STATUS: pcmw, rset, reset_seen, cmd_busy, guest-write count, cmd-overrun count |
+| `0x20` | W | ack reset_seen |
+| `0x24` | R | free-running heartbeat (PDP-11 clock domain) |
+
+`irq` is level-triggered and is exactly `pcmw or rset` - precisely the
+condition the microcode's `pcsrsrv` serviced - so the daemon is woken for
+real port commands only.
+
+Two details worth keeping in mind:
+
+- **SET_EVENTS/CLR_EVENTS set and clear bits in place**, rather than
+  assigning all seven at once the way the microcode's byte write did. The
+  guest clears those same bits asynchronously (write-one-to-clear), so a
+  read-modify-write from the daemon would lose a guest clear that landed
+  between its read and its write - resurrecting an interrupt the guest had
+  just acknowledged. Doing it in one PL cycle removes the race instead of
+  narrowing it.
+- **The CDC is one channel.** PCSR bits live in the `nclk` (gated cpuclk)
+  domain, AXI runs at 100 MHz. Every daemon write goes through one CMD
+  register with one 4-phase handshake, the same shape as `sddisk.vhd`'s
+  `read_start`/`read_done`. The AXI write is acknowledged immediately and
+  `cmd_busy` reports the handshake still running - deliberately, because
+  holding BVALID would park the ARM in an uninterruptible store for as long
+  as the PDP-11 clock is stretched, and hang the daemon outright if that
+  clock ever stopped.
+
+`have_xu_net` and `have_xu_soft` in `zynq_top.vhd` select between the two
+designs and **must never both be 1** - both decode `774510`.
+
+## PS side
+
+`petalinux/meta-user/recipes-apps/pdp11-hostd/files/xu_deuna.c`. The port
+command and ring-walking logic derives from **SIMH's `pdp11_xu.c`**
+(open-simh; copyright David T. Hittner and Robert M Supnik, notice retained
+in the file). Re-deriving the DEUNA protocol from scratch a third time was
+the one clearly avoidable risk here - see memory `xu-ethernet-bridge` for the
+two attempts that were abandoned. `Map_ReadW`/`Map_WriteW` become direct
+accesses to the mmapped window; the `eth_*` layer becomes the tap code. Every
+command was cross-checked against `xubw.mac`, the microcode being replaced.
+
+Structure: **one thread**, a `poll()` over `{uio, tap, timerfd}`, where the
+old design needed four (`serve_net` + rx + tx + heartbeat) and two
+mutex-protected queues. The ring state has a single owner, so there is
+nothing to lock.
+
+The receive path is the part to read first, because it is what the rewrite is
+*for*:
+
+```
+while (frames queued) {
+    nseg = rx_owned_run(framelen);   /* enough descriptors, ALL owned? */
+    if (!nseg) { stall++; set RCBI; break; }   /* leave it queued */
+    ...deliver...
+}
+```
+
+Checking the whole chain before writing any of it also closes a hole SIMH
+has: SIMH copies segment by segment and, if it runs out part-way, throws the
+half-delivered frame away. Here a frame is either delivered completely or
+left untouched at the head of a 256-deep queue (the old one was 20) for the
+next pass.
+
+### The UNIBUS map: the one that was missed
+
+**A bus master's 18-bit address is not a physical address on this machine.**
+`mmu.vhd` translates it - `phys = ubmo[addr(17:13)] + addr(12:0)` - whenever
+MMR3<5> is set, which 2.11BSD does on an 11/70 (`modelcode 70` =>
+`have_ubm = 1`, `mmu.vhd:572`). The old design never had to care: its DMA went
+out through the PL's own bus-master path, so the hardware did the translation
+for it. A port that reaches guest memory directly has to do the same
+translation itself.
+
+This was missed during planning - the check was a grep of `unibus.vhd` for UBA
+map registers, which found nothing, and the conclusion "there is no unibus map
+in this core" was wrong: the map lives in `mmu.vhd`. First bring-up therefore
+failed at the very first port command:
+
+```
+de0: read addr failed, csr0=4882<PCEI,DNI,INTR>, csr1=22
+```
+
+with the daemon reading a PCB that was not a PCB. The measurement that
+localised it: the guest handed us `pcbb = 0460000`, and a scan of 8 KB-aligned
+physical addresses found the real PCB - function code `02`, `FC_RDPA`, exactly
+the command that had just failed - at physical `0300000`. `0460000 >> 13` is
+entry 19, so `ubmo[19] = 0300000`.
+
+Worth noting *why* this was slow to see: the untranslated address did not
+return obvious garbage. It returned a plausible, regular, live structure
+(pointers at 32-byte intervals), because it was real guest memory - just not
+the guest memory we wanted. "The window is clearly working" and "the window is
+showing the right thing" are different claims.
+
+The fix, and the reason the register map above has a `UBM` entry: `mmu.vhd`
+gained a read-only tap on the map (`ubm_index`/`ubm_data`/`ubm_enable`),
+`xusoft.vhd` exposes it, and `xu_deuna.c` caches all 32 entries and translates
+every guest-memory access through `ub_phys()`. Two consequences worth keeping
+in mind:
+
+- **Accesses must be split at 8 KB boundaries.** Consecutive UNIBUS segments
+  can map anywhere relative to each other, and a 1518-byte frame straddling a
+  boundary is entirely ordinary - so `ub_read()`/`ub_write()` chunk by segment.
+  Getting this wrong would corrupt precisely the large transfers that matter.
+- **The memory window is 4 MB, not 256 KB.** Translated addresses are 22-bit.
+
+The cache is refreshed on every port command - which is exactly when 2.11BSD
+programs the map (init, ring format, start) - and on a 250 ms timer as
+insurance, rather than per frame.
+
+### Port state has to survive a daemon restart
+
+A restart of `pdp11-hostd` under a live guest loses every piece of port state
+the guest programmed. That is not recoverable by asking: raising USCI (the
+Unsolicited State Change Interrupt, which is exactly "my state changed without
+you asking, re-initialise me") does make the driver re-init, and it re-issues
+`FC_WRF`, `FC_WPA` and `FC_WMODE` - but **measured here, it does not re-issue
+`FC_WMAL`**.
+
+So the multicast list stays empty while everything else comes back, and DECnet
+fails in a way that is genuinely hard to read: hellos still go **out** to
+`AB-00-00-03-00-00`, the router's replies to `AB-00-00-04-00-00` are filtered
+away, and neither end sees an adjacency form. Nothing in the counters says
+"multicast list is empty".
+
+Hence `/srv/pdp11/xu_filter.conf`: the station address, multicast list and
+mode are written whenever the guest programs them, and restored when the
+daemon restarts under a still-RUNNING port. A guest that genuinely
+re-initialises overwrites it. The file can also be hand-seeded to recover a
+session without touching the guest.
+
+Two related conveniences, both earned the hard way during that bring-up:
+`NORESET=1 ./scripts/deploy_pdp11_hostd.sh` restarts the daemon without
+pulsing the PDP-11 reset (otherwise every deploy destroys the session you are
+trying to watch), and the daemon logs its own wire traffic - first frames each
+way, every distinct multicast group accepted or dropped, per-category filter
+counters, and a transmit-ring dump on a PDMD that finds nothing to send.
+**tcpdump does not work on this board**, so that logging is the only wire
+visibility there is.
+
+### The memory window, and why `memcpy()` is banned on it
+
+`pdp11ram` is `no-map`, so the kernel never registers it as RAM and ARM's
+`phys_mem_access_prot()` returns `pgprot_noncached` - we get **Device**
+memory, with `O_SYNC` or without. ARMv7 forbids unaligned and LDM/STM/NEON
+multi-word accesses to Device memory, and glibc's `memcpy` uses exactly
+those. So `memcpy()`/`memset()` on that window (including one the compiler
+synthesises from a struct assignment) is UNPREDICTABLE - it may work on one
+toolchain and fault or silently corrupt on the next. Hence the plain 16-bit
+accessors in `xu_deuna.c`, and the read-modify-write for an odd-addressed
+byte.
+
+Coherency needs no cache maintenance: `ddr_mem.vhd` reaches DDR over
+S_AXI_HP0 non-cacheably and waits for `BVALID` before releasing the PDP-11
+clock, and this mapping is uncached, so both sides meet at the DDR
+controller.
+
+## Diagnostics
+
+`/status` reports the port's own state rather than a DMA engine's: PCSR0/1,
+the port state nibble, ring bases/lengths/cursors, the filter (station
+address, whether the guest has programmed one, multicast count, promiscuous),
+and the flow counters.
+
+**`stall` is the counter that matters.** It counts frames that had to wait
+because the guest owned no free descriptor - the exact condition the old
+design destroyed frames on, silently, with nothing anywhere to show for it.
+A rising `stall` with a flat `drops.rxq` means back-pressure is working;
+drops only begin once the 256-deep queue itself fills.
+
+The web panel's RUN lamp now follows PCSR1's state nibble (3 = RUNNING),
+which states outright what it previously tried to infer - first from a
+free-running heartbeat (lit whenever the fabric was powered) and then from a
+DMA run counter.
+
+---
+
+# History: the "virtual ESP32" bridge
+
+Everything below describes the **previous** design, still in the tree and
+still buildable (`have_xu_net := 1`, `have_xu_soft := 0`). It is kept because
+the two bugs it took to bring up, and the theories that turned out wrong, are
+the map of this hardware - and because if the software DEUNA ever has to be
+backed out, this is what it backs out to.
+
+The design: reuse `xu.vhd`'s embedded PDP-11 and its `xubw.mac` DEUNA
+microcode completely unmodified, and replace only the *physical
+SPI-to-a-real-ESP32* half with an AXI-Lite bridge (`xuaxi.vhd`) exposing the
+identical XF/RT/RL/SRDY contract to `pdp11-hostd`, which reimplemented
+`app_spitask.c`'s exact framing (`hdrlen=12`, RX magic `0xaa 0x55`, TX magic
+`0xa0a0`, CRC32 on RX only) against a Linux tap device. It reached **0%
+packet loss** on 2.11BSD (41/41 pings) before being superseded.
 
 ## What it took: two bugs
 
@@ -271,26 +416,6 @@ before this work.
 
 RX was unaffected throughout, because writes are fire-and-forget (address,
 data and `dato` all asserted together).
-
-## Diagnostic registers
-
-Added to `xuaxi.vhd` to find the above, and deliberately kept — they cost
-about 130 flip-flops and roughly 80 LUTs, and each one eliminates a whole
-class of cause. All are also surfaced in `pdp11-hostd`'s `/status` JSON.
-
-| Offset | Name | Use |
-|---|---|---|
-| `0x100C` | HEARTBEAT | free-running counter in xu0's clock domain. Proves the clock is alive and reset isn't asserted — but **not** that the microcode is making progress (it ticks even if cpu0 is spinning or dead). |
-| `0x1010` | DEBUG1 | DMA FSM state + `srdy` (active low). |
-| `0x1014` | RUNSTATS | `run_start_count` / `run_done_count`. Stuck at 0 during an attempted transmit ⇒ the microcode never wrote RT at all. |
-| `0x1018` | DEBUG2 | PCSR0, PCSR1 port state, and outer/xubm/cpu0 npr+npg. |
-| `0x101C` | DEBUG3 | `ifetch_count` (cpu0 instruction fetches — distinguishes "microcode trapped" from "microcode spinning", which HEARTBEAT cannot) and `xubm_run_count` (guest-memory accesses). |
-
-The decisive triage is a single `/status` read: `ifetch_count` frozen ⇒
-microcode trapped or halted; `xubm_npr` high with `xubm_npg` low ⇒ waiting
-on a local bus grant; `ifetch_count` climbing but `run_start_count` stuck ⇒
-microcode running but never attempting a transfer (which is what pointed at
-SRDY).
 
 ## Theories that were wrong
 

@@ -427,28 +427,39 @@ const linkLamp = lampIn(document, 'link');
 let netPrev = null;
 
 /*
- * RUN means "the guest is driving this device" - NOT "xu0 is powered".
+ * RUN means "the guest is driving this device" - NOT "the fabric is powered".
  *
- * It used to follow heartbeat_alive, which is the free-running counter in
- * xu0's own clock domain: alive whenever the fabric is up, whether or not
- * anything on the PDP-11 side has ever touched the DEUNA. So RUN sat lit
- * next to run_start = 0, while the receive ring filled with broadcast that
- * nothing was draining and rx_drop_qfull climbed for hours. The lamp was
- * hiding exactly the condition it should have been showing.
+ * It used to follow heartbeat_alive, which is a free-running counter in the
+ * PDP-11's clock domain: alive whenever the fabric is up, whether or not
+ * anything on the PDP-11 side had ever touched the DEUNA. So RUN sat lit
+ * while the receive ring filled with broadcast that nothing was draining.
+ * The lamp was hiding exactly the condition it should have been showing.
+ * A second attempt inferred it from a DMA run counter moving.
  *
- * run_start only advances when the microcode runs a DMA cycle for a driver,
- * so that - not the heartbeat - is what RUN reflects now.
+ * Neither is needed now: with the port implemented in software, PCSR1's own
+ * state nibble says it outright. STATE_RUNNING (3) means the guest's driver
+ * has issued START and the rings are live - which is precisely the question
+ * the lamp is asking.
  */
-const RUN_IDLE_MS = 2500;   /* an active driver cycles far faster than this */
+const ST_RESET = 0, ST_READY = 2, ST_RUNNING = 3, ST_HALT = 8;
+
+function stateName(s) {
+  switch (s) {
+    case ST_RESET:   return 'reset';
+    case ST_READY:   return 'ready';
+    case ST_RUNNING: return 'running';
+    case ST_HALT:    return 'halted';
+    default:         return 'state ' + s;
+  }
+}
 
 function driverState(n) {
-  if (!n.present)            return { run: false, text: 'no UIO device — built without have_xu_net?' };
-  if (!n.hb_alive)           return { run: false, text: 'xu0 heartbeat stalled' };
-  if (!n.run_start)          return { run: false, text: 'xu0 idle · no driver started' };
-  if (n.run_idle_ms < 0 ||
-      n.run_idle_ms >= RUN_IDLE_MS)
-                             return { run: false, text: 'xu0 idle · driver quiet' };
-  return { run: true, text: 'xu0 · driver active' };
+  if (!n.present)  return { run: false, text: 'no UIO device — built without have_xu_soft?' };
+  if (!n.hb_alive) return { run: false, text: 'PDP-11 clock domain stalled' };
+  if (n.state !== ST_RUNNING)
+                   return { run: false, text: 'port ' + stateName(n.state) + ' · no driver started' };
+  if (!n.rings)    return { run: false, text: 'port running · rings not programmed' };
+  return { run: true, text: 'port running · driver active' };
 }
 
 function updateNet(n) {
@@ -460,14 +471,15 @@ function updateNet(n) {
 
   lampSet(lampIn(document, 'n-run'), st.run);
   lampSet(lampIn(document, 'n-carr'), n.present && !!n.if);
-  lampSet(lampIn(document, 'n-dma'),  n.present && n.dma_state !== 0);
+  lampSet(lampIn(document, 'n-rings'), n.present && n.rings);
 
   if (netPrev) {
     const dtx = n.tx_frames - netPrev.tx_frames;
     const drx = n.rx_frames - netPrev.rx_frames;
-    const ddr = (n.drops.bcast + n.drops.other + n.drops.rxq + n.drops.txq) -
-                (netPrev.drops.bcast + netPrev.drops.other +
-                 netPrev.drops.rxq + netPrev.drops.txq);
+    const ddr = (n.drops.rxq + n.drops.tx) -
+                (netPrev.drops.rxq + netPrev.drops.tx);
+    /* A stall is not a drop - nothing was lost, the guest was just slow - so
+     * it must not light the DROP lamp. It gets its own counter instead. */
     if (dtx) { lampBump(lampIn(document, 'n-xmit'), 1); lampBump(netLamp, 0.7); }
     if (drx) { lampBump(lampIn(document, 'n-recv'), 1); lampBump(netLamp, 0.7); }
     if (ddr) lampBump(lampIn(document, 'n-drop'), 0.8);
@@ -480,17 +492,40 @@ function updateNet(n) {
   $('#n-mac').textContent   = n.mac;
   $('#n-if').textContent    = n.if + (n.present ? '' : ' (idle)');
   $('#n-ip').textContent    = (n.ip && n.ip !== '0.0.0.0') ? n.ip : 'not learned yet';
-  $('#n-pcsr').textContent  = oct(n.pcsr0, 6) + '  st ' + n.dma_state;
+  $('#n-state').textContent = stateName(n.state) + (n.rings ? ' · rings up' : '');
+
+  /* The address the port answers to, and where it came from. A DECnet node
+     showing "ROM default" has not been programmed - that is the failure this
+     row exists to make obvious. */
+  $('#n-src').textContent = n.wpa ? 'set by guest (FC_WPA)' : 'ROM default';
+  const g = n.groups || [];
+  $('#n-groups').textContent =
+      n.promisc  ? 'ALL (promiscuous)' :
+      n.allmulti ? 'ALL multicast' :
+      g.length   ? g.join('  ') : 'none';
+
+  $('#n-rxqmax').textContent = n.rxq_max;
+
+  const f = n.filter || {};
+  $('#n-fmode').textContent = f.narrow ? '— NARROWED (-B)' : '';
+  $('#n-fu').textContent = f.uni;
+  $('#n-fb').textContent = f.bcast;
+  $('#n-fm').textContent = f.mcast;
+  $('#n-du').textContent = f.drop_uni;
+  $('#n-db').textContent = f.drop_bcast;
+  $('#n-dm').textContent = f.drop_mcast;
   $('#n-txf').textContent   = n.tx_frames;
   $('#n-txb').textContent   = bytes(n.tx_bytes);
   $('#n-txr').textContent   = n.tx_pps.toFixed(1);
   $('#n-rxf').textContent   = n.rx_frames;
   $('#n-rxb').textContent   = bytes(n.rx_bytes);
   $('#n-rxr').textContent   = n.rx_pps.toFixed(1);
-  $('#n-dbc').textContent  = n.drops.bcast;
-  $('#n-doth').textContent = n.drops.other;
-  $('#n-drxq').textContent = n.drops.rxq;
-  $('#n-dtxq').textContent = n.drops.txq;
+  $('#n-stall').textContent = n.stall;
+  /* A receive frame we could not deliver is lost whether the queue was full
+     or it simply went stale waiting - one number on the panel, both still
+     broken out in /status. */
+  $('#n-drxq').textContent  = n.drops.rxq + n.stale;
+  $('#n-dtxq').textContent  = n.drops.tx;
 }
 
 /* ---------------------------------------------------------------- render */

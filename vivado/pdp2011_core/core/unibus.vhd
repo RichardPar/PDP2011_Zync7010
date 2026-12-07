@@ -163,6 +163,33 @@ entity unibus is
       net_s_axi_rready  : in  std_logic := '0';
       net_irq           : out std_logic;
 
+-- xu as a SOFTWARE DEUNA (xusoft.vhd): the PCSR0-3 port registers only, with
+-- pdp11-hostd on the Zynq PS walking the descriptor rings in the guest's own
+-- memory (PS DDR) instead of the embedded PDP-11 + microcode inside xu.vhd.
+-- See xusoft.vhd's header for why. have_xu and have_xu_soft must never both
+-- be 1 - they decode the same unibus address (o"774510").
+      have_xu_soft : in integer range 0 to 1 := 0;
+      xu_s_axi_aclk    : in  std_logic := '0';
+      xu_s_axi_aresetn : in  std_logic := '1';
+      xu_s_axi_awaddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      xu_s_axi_awvalid : in  std_logic := '0';
+      xu_s_axi_awready : out std_logic;
+      xu_s_axi_wdata   : in  std_logic_vector(31 downto 0) := (others => '0');
+      xu_s_axi_wstrb   : in  std_logic_vector(3 downto 0) := (others => '0');
+      xu_s_axi_wvalid  : in  std_logic := '0';
+      xu_s_axi_wready  : out std_logic;
+      xu_s_axi_bresp   : out std_logic_vector(1 downto 0);
+      xu_s_axi_bvalid  : out std_logic;
+      xu_s_axi_bready  : in  std_logic := '0';
+      xu_s_axi_araddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      xu_s_axi_arvalid : in  std_logic := '0';
+      xu_s_axi_arready : out std_logic;
+      xu_s_axi_rdata   : out std_logic_vector(31 downto 0);
+      xu_s_axi_rresp   : out std_logic_vector(1 downto 0);
+      xu_s_axi_rvalid  : out std_logic;
+      xu_s_axi_rready  : in  std_logic := '0';
+      xu_irq           : out std_logic;
+
 -- kl11, console ports
       have_kl11 : in integer range 0 to 4 := 1;                      -- conditional compilation - number of kl11 controllers to include. Should normally be at least 1
 
@@ -667,6 +694,56 @@ component xu is
    );
 end component;
 
+component xusoft is
+   port(
+      base_addr : in std_logic_vector(17 downto 0);
+      ivec : in std_logic_vector(8 downto 0);
+
+      br : out std_logic;
+      bg : in std_logic;
+      int_vector : out std_logic_vector(8 downto 0);
+
+      bus_addr_match : out std_logic;
+      bus_addr : in std_logic_vector(17 downto 0);
+      bus_dati : out std_logic_vector(15 downto 0);
+      bus_dato : in std_logic_vector(15 downto 0);
+      bus_control_dati : in std_logic;
+      bus_control_dato : in std_logic;
+      bus_control_datob : in std_logic;
+
+      s_axi_aclk    : in  std_logic := '0';
+      s_axi_aresetn : in  std_logic := '1';
+      s_axi_awaddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      s_axi_awvalid : in  std_logic := '0';
+      s_axi_awready : out std_logic;
+      s_axi_wdata   : in  std_logic_vector(31 downto 0) := (others => '0');
+      s_axi_wstrb   : in  std_logic_vector(3 downto 0) := (others => '0');
+      s_axi_wvalid  : in  std_logic := '0';
+      s_axi_wready  : out std_logic;
+      s_axi_bresp   : out std_logic_vector(1 downto 0);
+      s_axi_bvalid  : out std_logic;
+      s_axi_bready  : in  std_logic := '0';
+      s_axi_araddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      s_axi_arvalid : in  std_logic := '0';
+      s_axi_arready : out std_logic;
+      s_axi_rdata   : out std_logic_vector(31 downto 0);
+      s_axi_rresp   : out std_logic_vector(1 downto 0);
+      s_axi_rvalid  : out std_logic;
+      s_axi_rready  : in  std_logic := '0';
+
+      irq : out std_logic;
+
+      ubm_index : out std_logic_vector(4 downto 0);
+      ubm_data : in std_logic_vector(21 downto 0) := (others => '0');
+      ubm_enable : in std_logic := '0';
+
+      have_xu_soft : in integer range 0 to 1 := 0;
+
+      nclk : in std_logic;
+      reset : in std_logic
+   );
+end component;
+
 component dr11c is
    port(
       base_addr : in std_logic_vector(17 downto 0);
@@ -1001,6 +1078,7 @@ signal br6_state : br6_states := br6_idle;
 type br5_states is (
    br5_rh0,
    br5_xu0,
+   br5_xus0,
    br5_rl0,
    br5_rk0,
    br5_dr11c0,
@@ -1147,6 +1225,22 @@ signal xu0_addr : std_logic_vector(17 downto 0);
 signal xu0_dato : std_logic_vector(15 downto 0);
 signal xu0_control_dati : std_logic;
 signal xu0_control_dato : std_logic;
+
+-- xusoft: the software-DEUNA port registers. No npr/bus master - the PS
+-- reaches guest memory itself, so this device never arbitrates for the bus.
+signal xus0_bg : std_logic;
+signal xus0_br : std_logic;
+signal xus0_ivec : std_logic_vector(8 downto 0);
+signal xus0_addr_match : std_logic;
+signal xus0_dati : std_logic_vector(15 downto 0);
+
+-- the UNIBUS map, read-only, from mmu0 to xus0. A device implemented on the
+-- PS reaches guest memory directly, so it has to redo in software the address
+-- translation mmu.vhd does for the PL's own bus masters. See xusoft.vhd's UBM
+-- register and mmu.vhd's ubm_index tap.
+signal ubm_index : std_logic_vector(4 downto 0);
+signal ubm_data : std_logic_vector(21 downto 0);
+signal ubm_enable : std_logic;
 
 signal dr11c0_addr_match : std_logic;
 signal dr11c0_dati : std_logic_vector(15 downto 0);
@@ -1488,6 +1582,10 @@ begin
 
       modelcode => modelcode,
       have_odd_abort => have_oddabort,
+
+      ubm_index => ubm_index,
+      ubm_data => ubm_data,
+      ubm_enable => ubm_enable,
 
       psw => cpu_psw,
       id => cpu_id,
@@ -2034,6 +2132,59 @@ begin
       cpuclk => clk,
       nclk => nclk,
       clk50mhz => clk50mhz,
+      reset => reset
+   );
+
+-- Same csr address, vector and br level as xu0 above - deliberately, since
+-- this is the same device seen by the guest, just implemented on the ARM
+-- instead of an embedded PDP-11. Exactly one of have_xu / have_xu_soft may be
+-- 1; both modules gate their address decode on their own flag, so with the
+-- other at 0 there is no conflict and its logic optimises away entirely.
+   xus0: xusoft port map(
+      base_addr => o"774510",
+      ivec => o"120",
+
+      br => xus0_br,
+      bg => xus0_bg,
+      int_vector => xus0_ivec,
+
+      bus_addr_match => xus0_addr_match,
+      bus_addr => unibus_addr,
+      bus_dati => xus0_dati,
+      bus_dato => unibus_dato,
+      bus_control_dati => unibus_control_dati,
+      bus_control_dato => unibus_control_dato,
+      bus_control_datob => unibus_control_datob,
+
+      s_axi_aclk    => xu_s_axi_aclk,
+      s_axi_aresetn => xu_s_axi_aresetn,
+      s_axi_awaddr  => xu_s_axi_awaddr,
+      s_axi_awvalid => xu_s_axi_awvalid,
+      s_axi_awready => xu_s_axi_awready,
+      s_axi_wdata   => xu_s_axi_wdata,
+      s_axi_wstrb   => xu_s_axi_wstrb,
+      s_axi_wvalid  => xu_s_axi_wvalid,
+      s_axi_wready  => xu_s_axi_wready,
+      s_axi_bresp   => xu_s_axi_bresp,
+      s_axi_bvalid  => xu_s_axi_bvalid,
+      s_axi_bready  => xu_s_axi_bready,
+      s_axi_araddr  => xu_s_axi_araddr,
+      s_axi_arvalid => xu_s_axi_arvalid,
+      s_axi_arready => xu_s_axi_arready,
+      s_axi_rdata   => xu_s_axi_rdata,
+      s_axi_rresp   => xu_s_axi_rresp,
+      s_axi_rvalid  => xu_s_axi_rvalid,
+      s_axi_rready  => xu_s_axi_rready,
+
+      irq => xu_irq,
+
+      ubm_index => ubm_index,
+      ubm_data => ubm_data,
+      ubm_enable => ubm_enable,
+
+      have_xu_soft => have_xu_soft,
+
+      nclk => nclk,
       reset => reset
    );
 
@@ -2641,6 +2792,7 @@ begin
       else rk0_dati when rk0_addr_match = '1'
       else rh0_dati when rh0_addr_match = '1'
       else xu0_dati when xu0_addr_match = '1'
+      else xus0_dati when xus0_addr_match = '1'
       else dr11c0_dati when dr11c0_addr_match = '1'
       else mncad0_dati when mncad0_addr_match = '1'
       else mnckw0_dati when mnckw0_addr_match = '1'
@@ -2678,6 +2830,7 @@ begin
       or rk0_addr_match = '1'
       or rh0_addr_match = '1'
       or xu0_addr_match = '1'
+      or xus0_addr_match = '1'
       or dr11c0_addr_match = '1'
       or mncad0_addr_match = '1'
       or mnckw0_addr_match = '1'
@@ -2909,6 +3062,9 @@ begin
                   elsif xu0_br = '1' then
                      br5_state <= br5_xu0;
                      cpu_br5 <= xu0_br;
+                  elsif xus0_br = '1' then
+                     br5_state <= br5_xus0;
+                     cpu_br5 <= xus0_br;
                   elsif rl0_br = '1' then
                      br5_state <= br5_rl0;
                      cpu_br5 <= rl0_br;
@@ -2935,6 +3091,14 @@ begin
                   xu0_bg <= cpu_bg5;
                   cpu_int_vector5 <= xu0_ivec;
                   if xu0_br = '0' and xu0_bg = '0' then
+                     br5_state <= br5_idle;
+                  end if;
+
+               when br5_xus0 =>
+                  cpu_br5 <= xus0_br;
+                  xus0_bg <= cpu_bg5;
+                  cpu_int_vector5 <= xus0_ivec;
+                  if xus0_br = '0' and xus0_bg = '0' then
                      br5_state <= br5_idle;
                   end if;
 

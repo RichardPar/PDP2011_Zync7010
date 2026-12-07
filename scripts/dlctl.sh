@@ -14,11 +14,11 @@
 # means RL for backward compatibility. The daemon persists whichever images
 # are loaded (both busses) and restores them across a reboot.
 #
-# Env: BOARD_IP (default 192.168.10.192), BOARD_PW (default 123456).
+# Env: BOARD_IP (default 192.168.10.185), BOARD_PW (default 123456).
 # RT-11: don't swap DL0/DB0 (system devices); swap a unit only when it's idle.
 
 set -euo pipefail
-BOARD_IP=${BOARD_IP:-192.168.10.192}
+BOARD_IP=${BOARD_IP:-192.168.10.185}
 BOARD_PW=${BOARD_PW:-123456}
 API="http://$BOARD_IP:8080"
 IMGDIR=/srv/pdp11

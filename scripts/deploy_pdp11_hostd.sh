@@ -24,7 +24,20 @@ SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTi
 echo "### copying $BIN to board (scp -O; plain scp/sftp is broken on the board)"
 sshpass -p "$PW" scp -O $SSHOPT "$BIN" "$BOARD:/tmp/pdp11-hostd.new"
 
-echo "### install binary, restart via the init script"
+# NORESET=1: restart the daemon WITHOUT -r, so the PDP-11 keeps running.
+# The init script's -r pulses the PDP-11 reset, which is right at boot but
+# destroys a live guest session - and that makes iterating on the network port
+# painful, because every deploy throws away the state you were trying to watch.
+# The daemon detects a restart under a live guest on its own (it sees the port
+# still RUNNING in the PL and raises USCI so the driver re-initialises), so
+# skipping the reset is safe.
+START_CMD="/etc/init.d/pdp11-hostd start"
+if [ -n "${NORESET:-}" ]; then
+  echo "### NORESET set - starting without -r (PDP-11 keeps running)"
+  START_CMD="nohup /usr/bin/pdp11-hostd -l $LOG -c /srv/pdp11/diskd.conf >/dev/null 2>&1 &"
+fi
+
+echo "### install binary, restart the daemon"
 sshpass -p "$PW" ssh $SSHOPT "$BOARD" "echo $PW | sudo -S bash -c '
   cp -f /tmp/pdp11-hostd.new /usr/bin/pdp11-hostd
   chmod 755 /usr/bin/pdp11-hostd
@@ -39,7 +52,7 @@ sshpass -p "$PW" ssh $SSHOPT "$BOARD" "echo $PW | sudo -S bash -c '
   kill -9 \$(pidof pdp11-hostd) 2>/dev/null || true
   sleep 1
 
-  /etc/init.d/pdp11-hostd start
+  $START_CMD
   sleep 2
   echo --- running: ---
   ps w | grep [p]dp11-hostd | grep -v grep

@@ -471,8 +471,10 @@ body {
  * the column is sized for the largest value it can hold and stays put.
  */
 .deuna {
-  padding: 10px; display: grid; gap: 10px;
-  grid-template-columns: auto auto minmax(220px, 1fr) 330px;
+  padding: 10px; display: grid; gap: 10px 12px;
+  /* row 1: lamps, meters, nameplate - the instrument.
+     row 2: the readouts, spanning all of it (see .deuna-counters). */
+  grid-template-columns: auto auto minmax(220px, 1fr);
   align-items: start;
 }
 @media (max-width: 980px) { .deuna { grid-template-columns: 1fr; } }
@@ -508,9 +510,27 @@ body {
 .plate-row label { font-size: 7px; letter-spacing: .15em; color: var(--ink-dim); }
 .plate-row b { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--ink); }
 
-.deuna-counters { font-family: var(--mono); font-size: 10px; color: var(--ink); width: 330px; }
-/* fixed layout + explicit column widths: the cells cannot resize to fit
- * their contents, so nothing downstream shifts when a counter rolls over */
+/* The joined-groups row can carry three MAC addresses, which is far wider
+ * than the plate. Let it wrap under its label and set it smaller, rather
+ * than stretching the plate or clipping the one value that says whether the
+ * guest ever programmed its multicast list. */
+.plate-row.wrap { display: block; }
+.plate-row.wrap b {
+  display: block; margin-left: 0; margin-top: 2px;
+  font-size: 9px; line-height: 1.45; white-space: normal; word-spacing: .25em;
+}
+/* The readouts: three equal-width blocks across the foot of the panel, top
+ * aligned and sharing one heading style, so they read as one instrument
+ * rather than as a column that kept growing. */
+.deuna-counters {
+  grid-column: 1 / -1;
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 18px;
+  font-family: var(--mono); font-size: 10px; color: var(--ink);
+}
+@media (max-width: 980px) { .deuna-counters { grid-template-columns: 1fr; gap: 0; } }
+
+/* Shared by both tables here: fixed layout so a counter rolling over from
+ * 999 to 1000 cannot shift the columns around it. */
 .deuna-counters table { border-collapse: collapse; table-layout: fixed; width: 100%; }
 .deuna-counters th {
   font-size: 7px; letter-spacing: .12em; color: var(--ink-dim);
@@ -522,25 +542,43 @@ body {
 }
 .deuna-counters td:first-child, .deuna-counters th:first-child {
   text-align: left; padding-left: 0; color: var(--ink-dim); letter-spacing: .1em;
-  width: 22%;
 }
-/* frames / bytes / frames-per-second, each wide enough for its worst case */
-.deuna-counters th:nth-child(2), .deuna-counters td:nth-child(2) { width: 30%; }
-.deuna-counters th:nth-child(3), .deuna-counters td:nth-child(3) { width: 26%; }
-.deuna-counters th:nth-child(4), .deuna-counters td:nth-child(4) { width: 22%; }
-/* the drop counts sit two-per-row, so the second pair needs its own label
- * cell - left aligned against its value, like the row labels on the left */
-.deuna-counters td.lbl {
-  text-align: left; color: var(--ink-dim); letter-spacing: .1em;
-  padding-left: 20px;      /* separate the pair from the value before it */
+
+/* traffic: three columns of magnitudes, each sized for its worst case */
+.traffic td:first-child, .traffic th:first-child { width: 22%; }
+.traffic th:nth-child(2), .traffic td:nth-child(2) { width: 30%; }
+.traffic th:nth-child(3), .traffic td:nth-child(3) { width: 26%; }
+.traffic th:nth-child(4), .traffic td:nth-child(4) { width: 22%; }
+
+/* filter: accepted vs dropped, by address kind. Two equal number columns,
+ * so the eye can compare straight down each one. */
+.matrix td:first-child, .matrix th:first-child { width: 40%; }
+.matrix th:nth-child(2), .matrix td:nth-child(2),
+.matrix th:nth-child(3), .matrix td:nth-child(3) { width: 30%; }
+
+/* a titled group of readouts - all three are identical in structure, which
+ * is what makes the row read as symmetric */
+.statblock h4 {
+  margin: 0 0 4px; font-weight: 400;
+  font-size: 7px; letter-spacing: .12em; color: var(--ink-dim);
+  border-top: 1px dashed rgba(0,0,0,.2); padding-top: 6px;
 }
-/* the DROPPED group heading, in the same table so its counts line up under
- * FRAMES with everything else */
-.deuna-counters tr.subhead td {
-  padding: 7px 0 3px; text-align: left;
-  color: var(--ink-dim); font-size: 7px; letter-spacing: .12em;
-  border-top: 1px dashed rgba(0,0,0,.2);
+.statblock h4 span { letter-spacing: .06em; opacity: .8; }
+
+/* independent label/value pairs, two per row. A grid rather than more table
+ * columns: these are unrelated readouts that merely share a heading, and
+ * each one sizes to its own label instead of a column width chosen for
+ * whichever neighbour happens to be widest. */
+.pairs { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.pairs > div {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 8px; padding: 1px 0;
+  border-bottom: 1px dotted rgba(0,0,0,.14);
 }
+.pairs span {
+  font-size: 7px; letter-spacing: .1em; color: var(--ink-dim); white-space: nowrap;
+}
+.pairs b { font-weight: 400; font-family: var(--mono); font-size: 10px; }
 
 /* Events get no rack of their own - this is a status board, not a log
  * viewer. The latest one shows briefly in the footer; the full record stays
