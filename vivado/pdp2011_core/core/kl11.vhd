@@ -141,11 +141,15 @@ signal recv_buf : std_logic_vector(7 downto 0);
 signal recv_work : std_logic_vector(7 downto 0);
 signal recv_bit : integer range 0 to 7 := 0;
 
+-- receive silo (FIFO). Lives in the clk50mhz domain, so it also absorbs
+-- stretches where the bus clock (nclk) is held by the DDR bridge.
+constant silo_bits : integer := 6;
+constant silo_size : integer := 2**silo_bits;
 subtype silo_byte is std_logic_vector(7 downto 0);
-type recv_silo_t is array(0 to 15) of silo_byte;
+type recv_silo_t is array(0 to silo_size-1) of silo_byte;
 signal recv_silo : recv_silo_t;
-signal recv_c : std_logic_vector(3 downto 0);
-signal recv_p : std_logic_vector(3 downto 0);
+signal recv_c : std_logic_vector(silo_bits-1 downto 0);
+signal recv_p : std_logic_vector(silo_bits-1 downto 0);
 
 signal recv_copy : std_logic := '0';
 constant recv_copy_filter_size : integer := 2;
@@ -224,7 +228,10 @@ begin
       6  when 230400,
       10 when others;                  -- fallback to 9600 when we don't know the translation
 
-   have_kl11_silo <= 1 when have_kl11_rtscts = 1 else 0;
+-- silo is always on: without it the receiver is a single RBUF and any byte
+-- not read by the CPU within one character time is overwritten (lost when
+-- characters arrive back-to-back). rtscts now only controls the rts output.
+   have_kl11_silo <= 1;
 
    have_kl11_rx_act <= 0;
    have_kl11_rx_err <= 1;
@@ -349,7 +356,13 @@ begin
                end if;
 
                recv_copy_filter <= recv_copy_filter(recv_copy_filter_t'high-1 downto 0) & recv_copy;
-               if recv_copy_filter = recv_copy_filter_t'(others => '1') and rx_copied = '0' then
+-- only accept the next byte from the silo once the cpu has taken the previous
+-- one (rx_done clear), and never in the middle of a bus access to this device -
+-- otherwise the silo just drains straight into the single rbuf and overruns it.
+-- while we hold off, recv_copy stays high and the byte waits in the silo.
+               if recv_copy_filter = recv_copy_filter_t'(others => '1') and rx_copied = '0'
+                  and (rx_done = '0' or have_kl11_silo = 0)
+                  and not (base_addr_match = '1' and (bus_control_dati = '1' or bus_control_dato = '1')) then
                   rx_buf <= recv_buf;
                   rx_done <= '1';
                   rx_copied <= '1';
@@ -431,7 +444,11 @@ begin
                      case bus_addr(2 downto 1) is
                         when "00" =>
                            rx_ie <= bus_dato(6);
-                           if bus_dato(0) = '1' then
+-- bit 0 (rdrenb, paper tape reader enable) clears done on a real dl11. with the
+-- silo the next byte is loaded into rbuf right after the rbuf read, so a driver
+-- that does rcsr |= rdrenb (or rewrites ie|rdrenb) in its receive interrupt
+-- would throw that byte away. only honour it when there is no silo.
+                           if bus_dato(0) = '1' and have_kl11_silo = 0 then
                               rx_done <= '0';
                            end if;
                         when "01" =>
@@ -479,8 +496,8 @@ begin
                   recv_frr <= '0';
                end if;
 
-               recv_c <= "0000";
-               recv_p <= "0000";
+               recv_c <= (others => '0');
+               recv_p <= (others => '0');
             end if;
          else
 
@@ -527,22 +544,26 @@ begin
                   if have_kl11_silo = 1 then
 
                      if recv_c /= recv_p then                                  -- if the silo is not empty
-                        if recv_copy = '0' then                                -- and if we're not already in an interchange with the controller
+                        if recv_copy = '0' and rx_copied_filter = rx_copied_filter_t'(others => '0') then  -- and if we're not already in an interchange with the controller (wait for rx_copied to drop too - full 4-phase handshake)
                            recv_copy <= '1';                                   -- then issue a byte to the controller to dispose of
                            recv_buf <= recv_silo(conv_integer(recv_c));        -- and this byte is what it is
                            recv_c <= recv_c + 1;                               -- and be done with it
                         end if;
                      end if;
 
-                     if (recv_p - recv_c) > "1011" then                        -- allow the silo to reach some size, but leave some headroom as well
-                        rts <= '1';                                            -- before blocking the transmitter on the other side
-                        rtsstretch <= samplerate*15;                           -- and block for a meaningful minimum of time, while we're at it
-                     elsif recv_p = recv_c then
-                        if rtsstretch = 0 then
-                           rts <= '0';
-                        else
-                           rtsstretch <= rtsstretch - 1;
+                     if have_kl11_rtscts = 1 then
+                        if conv_integer(recv_p - recv_c) > silo_size-24 then   -- leave headroom: the far end (linux 8250, software cts) can still have 16 fifo bytes + 1 in flight
+                           rts <= '1';                                         -- before blocking the transmitter on the other side
+                           rtsstretch <= samplerate*15;                        -- and block for a meaningful minimum of time, while we're at it
+                        elsif recv_p = recv_c then
+                           if rtsstretch = 0 then
+                              rts <= '0';
+                           else
+                              rtsstretch <= rtsstretch - 1;
+                           end if;
                         end if;
+                     else
+                        rts <= '0';
                      end if;
 
                   elsif have_kl11_rtscts = 1 then
@@ -610,9 +631,9 @@ begin
                            recv_count <= recv_count + 1;
                         end if;
                         if have_kl11_silo = 1 then                             -- if the silo is configured
-                           if recv_sample = 0 then                             -- and we're in the first sample of receiving the stopbit
+                           if recv_sample = 0 and (recv_p + 1) /= recv_c then  -- and we're in the first sample of receiving the stopbit, and the silo is not full
                               recv_p <= recv_p + 1;                            -- then add the byte to the silo
-                              recv_silo(conv_integer(recv_p)) <= recv_work;
+                              recv_silo(conv_integer(recv_p)) <= recv_work;    -- (when full, drop the new byte rather than wrapping and losing the whole silo)
                            end if;
                         else                                                   -- if no silo, then the byte will have been collected in recv_buf, which can be accessed by the controller
                            if recv_sample = 0 then

@@ -33,7 +33,7 @@ connect_bd_net [get_bd_pins processing_system7_0/FCLK_RESET0_N] [get_bd_pins pro
 # zynq_top_0's aresetn low momentarily without touching S_AXI_HP0/the
 # protocol converter/the rest of the fabric. ---
 set axi_interconn_gp0 [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect axi_interconn_gp0]
-# M00=reset gpio, M01=dbg gpio, M02/M03/M04 = uartlites, M05 = the
+# M00=reset gpio, M01=dbg gpio, M02/M03/M04 = 16550 uarts, M05 = the
 # "expansion" sub-interconnect below (RL/RH disk backends + network today,
 # more devices later without ever touching NUM_MI or uart_irq_concat here
 # again - see docs, this file's own header, and axi_interconn_expansion's
@@ -73,41 +73,54 @@ connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi
 connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi_gpio_reset/s_axi_aresetn]
 connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi_gpio_dbg/s_axi_aresetn]
 
-# --- three extra PDP-11 consoles via axi_uartlite (Serial1/2/3) ---
-# Each uartlite is wired BACK-TO-BACK with a KL11 in the fabric: uartlite.tx ->
-# zynq_top.serN_rx, zynq_top.serN_tx -> uartlite.rx. It's a real async serial
-# link, so the uartlite baud MUST match the KL11's kl_N_bps (ser1 19200, ser2
-# 9600, ser3 9600). ACLK is FCLK0 (100 MHz) - set as the uartlite ref freq so
-# the baud divisor is correct. Each uartlite's interrupt is wired to the PS via
-# IRQ_F2P (through the concat below): the Xilinx 6.1 uartlite driver REQUIRES an
-# IRQ (it has no polled mode - a driverless first attempt failed with "IRQ index
-# 0 not found"). Linux sees them as /dev/ttyUL* (raw, no getty).
-# In0..In2 = uartlites, In3 = RL disk backend, In4 = RH (RP06) disk backend,
+# --- three extra PDP-11 consoles via axi_uart16550 (Serial1/2/3) ---
+# Each 16550 is wired BACK-TO-BACK with a KL11 in the fabric: 16550.sout ->
+# zynq_top.serN_rx, zynq_top.serN_tx -> 16550.sin. It's a real async serial
+# link; unlike the uartlites these replaced, the baud is set by Linux (stty),
+# and it MUST match the KL11's kl_N_bps (ser1 19200, ser2 9600, ser3 9600).
+# Flow control: zynq_top.serN_rts (KL11 receive silo nearly full, '1' = stop)
+# drives the 16550's active-low ctsn directly, so with `stty crtscts` Linux
+# holds off instead of overrunning the KL11 (the uartlite had no CTS input, so
+# back-to-back bytes were lost). The modem inputs are tied inactive/present
+# (dcdn=dsrn=0, rin=1). The KL11 ignores the 16550's rtsn. Interrupts go to the
+# PS via IRQ_F2P (through the concat below). Linux sees them as /dev/ttyS*
+# (8250/of_serial).
+# In0..In2 = 16550s, In3 = RL disk backend, In4 = RH (RP06) disk backend,
 # In5 = network (xuaxi/pdp11-hostd) backend, In6 = XU port registers
 # (xusoft/pdp11-hostd's software DEUNA)
 set uart_irq_concat [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat uart_irq_concat]
 set_property -dict [list CONFIG.NUM_PORTS {7}] [get_bd_cells uart_irq_concat]
 connect_bd_net [get_bd_pins uart_irq_concat/dout] [get_bd_pins processing_system7_0/IRQ_F2P]
 
-set ser_bauds {19200 9600 9600}
-for {set i 1} {$i <= 3} {incr i} {
-   set baud [lindex $ser_bauds [expr {$i - 1}]]
-   set mi   [format "M%02d" [expr {$i + 1}]]   ;# M02, M03, M04
-   set ul   [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_uartlite axi_uartlite_$i]
-   # 8-N-1 are the IP defaults; only baud + the ref clock freq need setting
-   set_property -dict [list \
-      CONFIG.C_BAUDRATE $baud \
-      CONFIG.C_S_AXI_ACLK_FREQ_HZ {100000000} \
-   ] [get_bd_cells axi_uartlite_$i]
+# constant drivers for the unused 16550 modem inputs (shared by all three)
+set ser_const0 [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant ser_const0]
+set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {0}] $ser_const0
+set ser_const1 [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant ser_const1]
+set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {1}] $ser_const1
 
-   connect_bd_intf_net [get_bd_intf_pins axi_interconn_gp0/${mi}_AXI] [get_bd_intf_pins axi_uartlite_$i/S_AXI]
+for {set i 1} {$i <= 3} {incr i} {
+   set mi   [format "M%02d" [expr {$i + 1}]]   ;# M02, M03, M04
+   set ul   [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_uart16550 axi_uart16550_$i]
+   # ref clock = AXI clock (FCLK0); Linux computes the baud divisor from the
+   # device tree's clock-frequency
+   set_property -dict [list \
+      CONFIG.C_S_AXI_ACLK_FREQ_HZ {100000000} \
+   ] [get_bd_cells axi_uart16550_$i]
+
+   connect_bd_intf_net [get_bd_intf_pins axi_interconn_gp0/${mi}_AXI] [get_bd_intf_pins axi_uart16550_$i/S_AXI]
    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]        [get_bd_pins axi_interconn_gp0/${mi}_ACLK]
    connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn]    [get_bd_pins axi_interconn_gp0/${mi}_ARESETN]
-   connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]        [get_bd_pins axi_uartlite_$i/s_axi_aclk]
-   connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn]    [get_bd_pins axi_uartlite_$i/s_axi_aresetn]
+   connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]        [get_bd_pins axi_uart16550_$i/s_axi_aclk]
+   connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn]    [get_bd_pins axi_uart16550_$i/s_axi_aresetn]
+
+   # modem inputs: carrier + data-set-ready present, no ring, not frozen
+   connect_bd_net [get_bd_pins ser_const0/dout] [get_bd_pins axi_uart16550_$i/dcdn]
+   connect_bd_net [get_bd_pins ser_const0/dout] [get_bd_pins axi_uart16550_$i/dsrn]
+   connect_bd_net [get_bd_pins ser_const0/dout] [get_bd_pins axi_uart16550_$i/freeze]
+   connect_bd_net [get_bd_pins ser_const1/dout] [get_bd_pins axi_uart16550_$i/rin]
 
    # interrupt -> IRQ_F2P[i-1] via the concat
-   connect_bd_net [get_bd_pins axi_uartlite_$i/interrupt] [get_bd_pins uart_irq_concat/In[expr {$i - 1}]]
+   connect_bd_net [get_bd_pins axi_uart16550_$i/ip2intc_irpt] [get_bd_pins uart_irq_concat/In[expr {$i - 1}]]
 
    # back-to-back with zynq_top_0's serN_tx/serN_rx (wired below, after the
    # zynq_top_0 cell is created)
@@ -115,7 +128,7 @@ for {set i 1} {$i <= 3} {incr i} {
 
 # --- expansion sub-interconnect (M05 on the outer axi_interconn_gp0): one
 # nested axi_interconnect instance carrying every PS-facing device bridge
-# that isn't the reset/dbg GPIOs or the extra-console uartlites above - RL
+# that isn't the reset/dbg GPIOs or the extra-console 16550s above - RL
 # disk, RH (RP06) disk, and network today. Reuses the exact same proven IP
 # as axi_interconn_gp0 itself rather than any hand-written AXI-Lite address
 # router, and means the OUTER interconnect's NUM_MI/uart_irq_concat sizing
@@ -184,11 +197,13 @@ foreach p {uart_tx uart_rx sd_cs sd_mosi sd_sclk sd_miso led_n neo_dout} {
 }
 connect_bd_net [get_bd_pins zynq_top_0/dbg_status] [get_bd_pins axi_gpio_dbg/gpio_io_i]
 
-# back-to-back serial links between each uartlite and zynq_top_0's serN pins
-# (internal nets - the extra consoles never reach physical pins)
+# back-to-back serial links between each 16550 and zynq_top_0's serN pins
+# (internal nets - the extra consoles never reach physical pins), plus the
+# KL11 silo flow control into the 16550's ctsn
 for {set i 1} {$i <= 3} {incr i} {
-   connect_bd_net [get_bd_pins axi_uartlite_$i/tx] [get_bd_pins zynq_top_0/ser${i}_rx]
-   connect_bd_net [get_bd_pins zynq_top_0/ser${i}_tx] [get_bd_pins axi_uartlite_$i/rx]
+   connect_bd_net [get_bd_pins axi_uart16550_$i/sout] [get_bd_pins zynq_top_0/ser${i}_rx]
+   connect_bd_net [get_bd_pins zynq_top_0/ser${i}_tx] [get_bd_pins axi_uart16550_$i/sin]
+   connect_bd_net [get_bd_pins zynq_top_0/ser${i}_rts] [get_bd_pins axi_uart16550_$i/ctsn]
 }
 
 # --- RL disk backend: axi_interconn_expansion/M00 -> zynq_top_0's inferred
@@ -265,13 +280,13 @@ assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0
 assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
    [get_bd_addr_segs axi_gpio_dbg/S_AXI/Reg] -offset 0x41210000 -range 4K -force
 
-# the 3 extra-console uartlites at 0x42000000/0x42010000/0x42020000
-# (PetaLinux auto-generates the /dev/ttyUL* nodes from these; the reset-gpio
+# the 3 extra-console 16550s at 0x42000000/0x42010000/0x42020000
+# (PetaLinux auto-generates the /dev/ttyS* nodes from these; the reset-gpio
 # devmem base 0x41200000 is unaffected)
 for {set i 1} {$i <= 3} {incr i} {
    set off [format 0x%08x [expr {0x42000000 + ($i - 1) * 0x10000}]]
    assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
-      [get_bd_addr_segs axi_uartlite_$i/S_AXI/Reg] -offset $off -range 64K -force
+      [get_bd_addr_segs -of_objects [get_bd_intf_pins axi_uart16550_$i/S_AXI]] -offset $off -range 64K -force
 }
 
 # RL disk backend AXI-Lite slave at 0x43000000 (pdp11-hostd finds it via the

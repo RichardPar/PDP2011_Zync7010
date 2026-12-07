@@ -1,6 +1,18 @@
 /include/ "system-conf.dtsi"
 / {
 	/*
+	 * Pin the PDP-11 console UARTs (axi_uart16550_1..3, wired to KL11
+	 * kl1..kl3) to /dev/ttyS1..3 so Linux numbering matches the guest's
+	 * ttyS1..3. The generator otherwise orders them 0x42010000, 0x42020000,
+	 * 0x42000000. serial0 stays the PS console (ttyPS0).
+	 */
+	aliases {
+		serial1 = &axi_uart16550_1;
+		serial2 = &axi_uart16550_2;
+		serial3 = &axi_uart16550_3;
+	};
+
+	/*
 	 * Keep Linux off the top 8 MB of DDR3 (0x1F800000-0x1FFFFFFF): the
 	 * PDP-11 core uses the bottom 4 MB of that window as its main memory
 	 * over S_AXI_HP0 (ddr_base = 0x1F800000). no-map so the kernel never

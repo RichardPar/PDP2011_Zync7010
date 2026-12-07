@@ -32,7 +32,7 @@ Peripherals, and where each is documented:
 | Device | Backed by | Section |
 |---|---|---|
 | KL11 `kl0` console | physical FPGA pins (P20/T19) | "Serial consoles and TU58" |
-| KL11 `kl1`-`kl3` | `axi_uartlite` ↔ Linux `/dev/ttyUL*` | "Serial consoles and TU58" |
+| KL11 `kl1`-`kl3` | `axi_uart16550` ↔ Linux `/dev/ttyS1`-`ttyS3` | "Serial consoles and TU58" |
 | RL11 disks (DL0-DL3) | image files on the PS over AXI | "File-backed RL disk" |
 | RH70/RP06 disk (DB0) | image file on the PS over AXI | "File-backed RH/RP06 disk" |
 | XU (DEUNA) Ethernet | Linux `tap0` bridged to `eth0` over AXI | "Networking" |
@@ -105,7 +105,7 @@ In `project-spec/meta-user`:
   `reg = <0x1f800000 0x800000>`.
 - `pdp11-scripts` recipe — installs `pdp11_reset.sh`.
 - `tu58fs` and `picocom` recipes, plus `bsp.cfg` enabling
-  `CONFIG_SERIAL_UARTLITE` (the `kl1`-`kl3` consoles) and `CONFIG_TUN` (the
+  `CONFIG_SERIAL_8250` + `CONFIG_SERIAL_OF_PLATFORM` (the `kl1`-`kl3` consoles) and `CONFIG_TUN` (the
   network bridge's tap device).
 - `pdp11-hostd` recipe — the daemon serving both disk bridges and the network
   bridge, plus `dlctl` for the runtime disk-swap API.
@@ -177,33 +177,38 @@ or SD card don't come up.
 
 The core is built `have_kl11 => 4`. `kl0` is the physical console on P20/T19.
 The other three (`kl1`/`kl2`/`kl3`, RT-11 `TT1:`/`TT2:`/`TT3:`) are wired
-back-to-back with an `axi_uartlite` each, inside the fabric: KL11 `tx` to
-uartlite `rx`, uartlite `tx` to KL11 `rx`. Each link is real async serial, so
-the uartlite baud must match the KL11's. Linux sees each uartlite as a
-`/dev/ttyUL*`, so opening that port is the same as sitting at that PDP-11
-terminal.
+back-to-back with an `axi_uart16550` each, inside the fabric: KL11 `tx` to
+16550 `sin`, 16550 `sout` to KL11 `rx`. Each link is real async serial. Linux
+sees each 16550 as a `/dev/ttyS*` (8250 driver), so opening that port is the
+same as sitting at that PDP-11 terminal.
 
-| Linux dev | uartlite | IRQ | Baud | KL11 (addr/vec) | RT-11 |
+| Linux dev | 16550 | IRQ | Baud | KL11 (addr/vec) | RT-11 |
 |---|---|---|---|---|---|
-| `/dev/ttyUL1` | `0x42000000` | 39 | 19200 | `kl1` 776500 / 300 | `TT1:` |
-| `/dev/ttyUL2` | `0x42010000` | 40 | 9600 | `kl2` 776510 / 310 | `TT2:` |
-| `/dev/ttyUL3` | `0x42020000` | 41 | 9600 | `kl3` 776520 / 320 | `TT3:` |
+| `/dev/ttyS1` | `0x42000000` | 39 | 19200 | `kl1` 776500 / 300 | `TT1:` |
+| `/dev/ttyS2` | `0x42010000` | 40 | 9600 | `kl2` 776510 / 310 | `TT2:` |
+| `/dev/ttyS3` | `0x42020000` | 41 | 9600 | `kl3` 776520 / 320 | `TT3:` |
 
-The uartlites sit on `M_AXI_GP0`, alongside the reset/debug GPIOs and the RL/RH
-disk backends below (7 masters on that interconnect as of the RH bridge).
-The 6.1 uartlite driver has no polled mode: with interrupts unwired it fails at
-probe with `IRQ index 0 not found`, so each `interrupt` goes to the PS through
-an `xlconcat` into `IRQ_F2P` (`PCW_USE_FABRIC_INTERRUPT` and `PCW_IRQ_F2P_INTR`
-enabled in the PS7 config). The `Runtime PM usage count underflow` line at probe
-is cosmetic. Kernel side: `CONFIG_SERIAL_UARTLITE=y`, `NR_UARTS=4` via
-`bsp.cfg`, no getty on the `ttyUL*`.
+The `ttyS1`-`ttyS3` numbering is pinned by `aliases` in `system-user.dtsi` (the
+generator otherwise orders them 0x42010000, 0x42020000, 0x42000000). The PS
+console stays `ttyPS0`.
 
-The uartlite baud is fixed in hardware, so the Linux-side `stty` baud is
-ignored — just open the port.
+**Baud and flow control.** The KL11 baud is fixed in the fabric, but the 16550
+baud is set by Linux, so it must match. Use `stty -F /dev/ttyS1 19200 crtscts`
+(9600 for ttyS2/3). Each KL11's receive silo (64 bytes, `kl11.vhd`) raises
+`rts` when it holds more than 40 bytes. That drives the 16550's `ctsn`, so with
+`crtscts` Linux stops sending instead of overrunning the KL11. Without
+`crtscts`, back-to-back input can still be lost once the silo fills. The
+headroom covers the 16550's 16-byte TX FIFO, which still drains after CTS
+drops, because the 8250 driver handles CTS in software. The KL11 ignores the
+16550's `rtsn`.
+
+The 16550s sit on `M_AXI_GP0`, alongside the reset/debug GPIOs and the RL/RH
+disk backends below. Each interrupt goes to the PS through an `xlconcat` into
+`IRQ_F2P`.
 
 `tu58fs` ([github.com/RichardPar/tu58fs](https://github.com/RichardPar/tu58fs))
 is in the rootfs. It emulates a TU58 DECtape II over serial; point it at one of
-the `ttyUL*` ports to give the PDP-11 a `DD:` tape. `picocom` is also included
+the `ttyS*` ports to give the PDP-11 a `DD:` tape (e.g. `tu58fs -p /dev/ttyS3 -b 9600 ...`). `picocom` is also included
 for talking to the ports. Both are recipes under the PetaLinux project;
 `tu58fs` is a pinned-commit git recipe with a Makefile override so it
 cross-compiles for ARM.

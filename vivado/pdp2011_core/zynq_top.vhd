@@ -64,16 +64,22 @@ entity zynq_top is
 
       -- three extra PDP-11 consoles (KL11 kl1/kl2/kl3 = RT-11 TT1:/TT2:/TT3:),
       -- NOT brought to physical pins - each wired back-to-back with an
-      -- axi_uartlite in the fabric (see 02_create_bd.tcl) so Linux reaches them
-      -- as /dev/ttyUL*. tx is core->uartlite, rx is uartlite->core; the link is
-      -- a real async serial line so each baud must match its uartlite:
-      -- ser1 = 19200, ser2 = 9600, ser3 = 9600.
+      -- axi_uart16550 in the fabric (see 02_create_bd.tcl) so Linux reaches
+      -- them as /dev/ttyS*. tx is core->16550 sin, rx is 16550 sout->core; the
+      -- link is a real async serial line so the Linux-side stty baud must match
+      -- the KL11's: ser1 = 19200, ser2 = 9600, ser3 = 9600.
+      -- serN_rts is the KL11's receive-silo flow control ('1' = stop sending),
+      -- wired to the 16550's active-low ctsn, so Linux (with stty crtscts)
+      -- holds off instead of overrunning the KL11.
       ser1_tx   : out std_logic;
       ser1_rx   : in  std_logic;
+      ser1_rts  : out std_logic;
       ser2_tx   : out std_logic;
       ser2_rx   : in  std_logic;
+      ser2_rts  : out std_logic;
       ser3_tx   : out std_logic;
       ser3_rx   : in  std_logic;
+      ser3_rts  : out std_logic;
 
       -- bring-up diagnostics (2026-08 - console produced no output on
       -- first real hardware test; physical link independently confirmed
@@ -329,20 +335,26 @@ begin
          -- Serial1: kl1 @ 776500/vec300 (TT1:), 19200, 8-bit clean
          tx1           => ser1_tx,
          rx1           => ser1_rx,
+         rts1          => ser1_rts,
          kl1_bps       => 19200,
          kl1_force7bit => 0,
+         kl1_rtscts    => 1,
 
          -- Serial2: kl2 @ 776510/vec310 (TT2:), 9600, 8-bit clean
          tx2           => ser2_tx,
          rx2           => ser2_rx,
+         rts2          => ser2_rts,
          kl2_bps       => 9600,
          kl2_force7bit => 0,
+         kl2_rtscts    => 1,
 
          -- Serial3: kl3 @ 776520/vec320 (TT3:), 9600, 8-bit clean
          tx3           => ser3_tx,
          rx3           => ser3_rx,
+         rts3          => ser3_rts,
          kl3_bps       => 9600,
          kl3_force7bit => 0,
+         kl3_rtscts    => 1,
 
          have_rl         => 1,
          -- RL11 is backed by the AXI file-backed disk (rl_disk_s_axi_* below),

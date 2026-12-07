@@ -1,7 +1,7 @@
 SUMMARY = "tu58fs - TU58 DECtape II emulator (serial RSP) for the PDP-11"
 DESCRIPTION = "Emulates a TU58 DECtape II over an RS-232/serial line so a PDP-11 \
 can access DD: tapes and share files. Pairs with the extra KL11 consoles on \
-/dev/ttyUL* (e.g. tu58fs on ttyUL2)."
+/dev/ttyS1-3 (e.g. tu58fs on ttyS3)."
 HOMEPAGE = "https://github.com/RichardPar/tu58fs"
 LICENSE = "CLOSED"
 
