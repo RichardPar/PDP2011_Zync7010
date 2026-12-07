@@ -336,6 +336,31 @@ signal ca_offset : std_logic_vector(23 downto 0);
 signal dn_offset : std_logic_vector(23 downto 0);
 signal sd_addr : std_logic_vector(23 downto 0);
 
+-- multi-drive support. The per-drive registers above (rmda, rmds, rmer1/2,
+-- rmmr1/2, rmof, rmdc) are the WORKING SET of the currently selected drive,
+-- active_unit. The other drives' copies live packed in drv_bank. When
+-- rmcs2_u selects a different existing drive, the working set is saved to
+-- drv_bank(active_unit) and the new drive's copy is loaded. RMCS2 writes
+-- are refused while GO is set, and seeks complete instantly, so nothing is
+-- ever in flight on a deselected drive. rmas reports every drive's ATA.
+-- The disk address carries the unit in sd_addr(23 downto 20), i.e. each
+-- drive is a 2^20-sector stripe of the backing store.
+constant rh_ndrives : integer := 2;                                  -- drives on this controller (1..8)
+constant drv_w : integer := 102;                                     -- packed per-drive state width
+subtype drv_t is std_logic_vector(drv_w-1 downto 0);
+signal drv_bank : std_logic_vector(rh_ndrives*drv_w-1 downto 0);  -- drive i at bits i*drv_w+drv_w-1 .. i*drv_w
+                                                                     -- (flat, not an array of slv: that would make
+                                                                     -- "&" ambiguous in the address arithmetic)
+signal drv_ws : drv_t;                                               -- working set, packed
+signal active_unit : integer range 0 to rh_ndrives-1 := 0;
+signal sd_lba : std_logic_vector(23 downto 0);
+-- packed layout: ta 101:94 sa 93:86 dc 85:70 mr1 69:54 mr2 53:38 er1 37:22
+--                er2 21:14 ds 13:4 (ata pip mol wrl lst pgm dpr dry vv om) of 3:0
+constant drv_default : drv_t :=
+   x"00" & x"00" & x"0000" & "0000000000001000" & "0001001111111111" & x"0000" & x"00"
+   & "0010001110" & "0000";
+constant drv_ata : integer := 13;
+
 type busmaster_state_t is (
    busmaster_idle,
    busmaster_read,
@@ -454,7 +479,14 @@ begin
 
    rmcs1_bae <= rmbae(1 downto 0);
 
-   rmcs2_ned <= '0' when rmcs2_u = "000" else '1';          -- sorry, one drive only
+   rmcs2_ned <= '0' when conv_integer(rmcs2_u) < rh_ndrives else '1';
+
+   drv_ws <= rmda_ta & rmda_sa & rmdc & rmmr1 & rmmr2
+      & rmer1_dck & rmer1_uns & rmer1_opi & rmer1_dte & rmer1_wle & rmer1_iae & rmer1_aoe & rmer1_hcrc
+      & rmer1_hce & rmer1_ech & rmer1_wcf & rmer1_fer & rmer1_par & rmer1_rmr & rmer1_ilr & rmer1_ilf
+      & rmer2_bse & rmer2_ski & rmer2_ope & rmer2_ivc & rmer2_lsc & rmer2_lbc & rmer2_dvc & rmer2_dpe
+      & rmds_ata & rmds_pip & rmds_mol & rmds_wrl & rmds_lst & rmds_pgm & rmds_dpr & rmds_dry & rmds_vv & rmds_om
+      & rmof_fmt & rmof_eci & rmof_hci & rmof_ofd;
 
    rmcs3_ie <= rmcs1_ie;
 
@@ -472,6 +504,7 @@ begin
       variable v_rtrk : std_logic;
       variable v_rcyl : std_logic;
       variable v_iae : std_logic;
+      variable v_u : integer range 0 to rh_ndrives-1;
    begin
       if nclk = '1' and nclk'event then
          if reset = '1' then
@@ -561,7 +594,11 @@ begin
 
 -- rmds  17 776 712                                             -- drive status
                      when "00101" =>
-                        bus_dati <= rmds_ata & rmds_err & rmds_pip & rmds_mol & rmds_wrl & rmds_lst & rmds_pgm & rmds_dpr & rmds_dry & rmds_vv & "00000" & rmds_om;
+                        if rmcs2_ned = '1' then
+                           bus_dati <= (others => '0');
+                        else
+                           bus_dati <= rmds_ata & rmds_err & rmds_pip & rmds_mol & rmds_wrl & rmds_lst & rmds_pgm & rmds_dpr & rmds_dry & rmds_vv & "00000" & rmds_om;
+                        end if;
 
 -- rmer1 17 776 714                                             -- error status 1
                      when "00110" =>
@@ -569,7 +606,14 @@ begin
 
 -- rmas  17 776 716                                             -- attention summary
                      when "00111" =>
-                        bus_dati <= "000000000000000" & rmds_ata;
+                        bus_dati <= (others => '0');
+                        for i in 0 to rh_ndrives-1 loop
+                           if i = active_unit then
+                              bus_dati(i) <= rmds_ata;
+                           else
+                              bus_dati(i) <= drv_bank(i*drv_w+drv_ata);
+                           end if;
+                        end loop;
 
 -- rmla  17 776 720                                             -- look ahead???
                      when "01000" =>
@@ -581,6 +625,9 @@ begin
 
 -- rmdt  17 776 726                                             -- drive type
                      when "01011" =>
+                        if rmcs2_ned = '1' then
+                           bus_dati <= (others => '0');                -- no drive: drive type 0
+                        else
                         case rh_type is
                            when 1 =>
                               bus_dati <= "0" & o"00047";       -- the mythical rm06
@@ -597,10 +644,11 @@ begin
                            when others =>
                               bus_dati <= "0" & o"20777";       -- illegal value, I hope
                         end case;
+                        end if;
 
 -- rmsn  17 776 730                                             -- serial number
                      when "01100" =>
-                        bus_dati <= "0" & o"20040";
+                        bus_dati <= conv_std_logic_vector(8224 + active_unit, 16);   -- o20040 + unit, distinct per drive
 
 -- rmof  17 776 732                                             -- offset
                      when "01101" =>
@@ -713,7 +761,15 @@ begin
 
 -- rmas  17 776 716                                             -- attention summary
                            when "00111" =>
-                              rmds_ata <= '0';                   -- FIXME, not correct@!
+                              for i in 0 to rh_ndrives-1 loop   -- write 1 to clear that drive's ATA
+                                 if bus_dato(i) = '1' then
+                                    if i = active_unit then
+                                       rmds_ata <= '0';
+                                    else
+                                       drv_bank(i*drv_w+drv_ata) <= '0';
+                                    end if;
+                                 end if;
+                              end loop;
 
 -- rmmr1  17 776 724                                            -- maintenance register
                            when "01010" =>
@@ -792,7 +848,7 @@ begin
 
 -- rmas  17 776 716                                             -- attention summary
                            when "00111" =>
-                              rmds_ata <= '0';
+                              null;                              -- no drives above unit 7
 
 -- rmof  17 776 732                                             -- offset
                            when "01101" =>
@@ -896,8 +952,10 @@ begin
                      rmer2_ivc <= '1';
                      rmcs1_go <= '0';
                      rmds_ataset <= '1';
-                  elsif rmcs2_u /= "000" then
-                   -- nothing - there is one drive only
+                  elsif rmcs2_ned = '1' then
+                     rmcs1_go <= '0';                   -- nonexistent drive: NED (in rmcs2) flags it
+                  elsif conv_integer(rmcs2_u) /= active_unit then
+                     null;                              -- drive swap pending, it completes next cycle
                   else
 
                      if unsigned(rmdc) < unsigned(noofcyl) then
@@ -1205,6 +1263,10 @@ begin
                   rmcs2_pat <= '0';
                   rmcs2_bai <= '0';
                   rmcs2_u <= "000";                                  -- unit number
+                  active_unit <= 0;
+                  for i in 0 to rh_ndrives-1 loop
+                     drv_bank(i*drv_w+drv_w-1 downto i*drv_w) <= drv_default;
+                  end loop;
 
 -- rmds  17 776 712                                             -- drive status
                   rmds_ata <= '0';
@@ -1273,6 +1335,57 @@ begin
                   rmmr2 <= "0" & o"11777";
 
                end if;
+
+-- drive select changed: save the working set, load the newly selected drive
+               if rmcs2_ned = '0' and conv_integer(rmcs2_u) /= active_unit
+               and rmds_ataset = '0' and rmcs2_clr = '0' and error_reset = '0' then
+                  v_u := conv_integer(rmcs2_u);
+                  drv_bank(active_unit*drv_w+drv_w-1 downto active_unit*drv_w) <= drv_ws;
+                  active_unit <= v_u;
+                  rmda_ta <= drv_bank(v_u*drv_w+101 downto v_u*drv_w+94);
+                  rmda_sa <= drv_bank(v_u*drv_w+93 downto v_u*drv_w+86);
+                  rmdc <= drv_bank(v_u*drv_w+85 downto v_u*drv_w+70);
+                  rmmr1 <= drv_bank(v_u*drv_w+69 downto v_u*drv_w+54);
+                  rmmr2 <= drv_bank(v_u*drv_w+53 downto v_u*drv_w+38);
+                  rmer1_dck <= drv_bank(v_u*drv_w+37);
+                  rmer1_uns <= drv_bank(v_u*drv_w+36);
+                  rmer1_opi <= drv_bank(v_u*drv_w+35);
+                  rmer1_dte <= drv_bank(v_u*drv_w+34);
+                  rmer1_wle <= drv_bank(v_u*drv_w+33);
+                  rmer1_iae <= drv_bank(v_u*drv_w+32);
+                  rmer1_aoe <= drv_bank(v_u*drv_w+31);
+                  rmer1_hcrc <= drv_bank(v_u*drv_w+30);
+                  rmer1_hce <= drv_bank(v_u*drv_w+29);
+                  rmer1_ech <= drv_bank(v_u*drv_w+28);
+                  rmer1_wcf <= drv_bank(v_u*drv_w+27);
+                  rmer1_fer <= drv_bank(v_u*drv_w+26);
+                  rmer1_par <= drv_bank(v_u*drv_w+25);
+                  rmer1_rmr <= drv_bank(v_u*drv_w+24);
+                  rmer1_ilr <= drv_bank(v_u*drv_w+23);
+                  rmer1_ilf <= drv_bank(v_u*drv_w+22);
+                  rmer2_bse <= drv_bank(v_u*drv_w+21);
+                  rmer2_ski <= drv_bank(v_u*drv_w+20);
+                  rmer2_ope <= drv_bank(v_u*drv_w+19);
+                  rmer2_ivc <= drv_bank(v_u*drv_w+18);
+                  rmer2_lsc <= drv_bank(v_u*drv_w+17);
+                  rmer2_lbc <= drv_bank(v_u*drv_w+16);
+                  rmer2_dvc <= drv_bank(v_u*drv_w+15);
+                  rmer2_dpe <= drv_bank(v_u*drv_w+14);
+                  rmds_ata <= drv_bank(v_u*drv_w+13);
+                  rmds_pip <= drv_bank(v_u*drv_w+12);
+                  rmds_mol <= drv_bank(v_u*drv_w+11);
+                  rmds_wrl <= drv_bank(v_u*drv_w+10);
+                  rmds_lst <= drv_bank(v_u*drv_w+9);
+                  rmds_pgm <= drv_bank(v_u*drv_w+8);
+                  rmds_dpr <= drv_bank(v_u*drv_w+7);
+                  rmds_dry <= drv_bank(v_u*drv_w+6);
+                  rmds_vv <= drv_bank(v_u*drv_w+5);
+                  rmds_om <= drv_bank(v_u*drv_w+4);
+                  rmof_fmt <= drv_bank(v_u*drv_w+3);
+                  rmof_eci <= drv_bank(v_u*drv_w+2);
+                  rmof_hci <= drv_bank(v_u*drv_w+1);
+                  rmof_ofd <= drv_bank(v_u*drv_w+0);
+               end if;
             end if;
 
          end if;
@@ -1306,7 +1419,10 @@ begin
    when rh_type = 7                                                  -- rmdc * 1600, rp07
    else "000000000000000000000000";
 
-   sd_addr <=
+   sd_addr <= sd_lba when rh_ndrives = 1
+      else conv_std_logic_vector(active_unit, 4) & sd_lba(19 downto 0);
+
+   sd_lba <=
       rmdc(12 downto 0) & rmda_ta(4 downto 0) & rmda_sa(5 downto 0)
    when rh_type = 1                                                  -- 2048*dc + 64*ta + sa : rm06
    else

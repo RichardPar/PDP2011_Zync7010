@@ -127,7 +127,7 @@ typedef struct {
    const char *uio_name;           /* fallback uio name match (device-tree linux,uio-name) */
    int         buf_words;          /* sector buffer words actually moved */
    int         sector_bytes;       /* bytes per sector on this bus (buf_words * 2, or less) */
-   int         max_units;          /* 4 for RL, 1 for RH (the core supports one RH drive) */
+   int         max_units;          /* 4 for RL, 2 for RH (rh11.vhd rh_ndrives) */
    int         min_units;          /* units the web panel always draws, mounted or not;
                                     * above this a drive only appears once something is
                                     * actually configured into it (see "show" in the
@@ -178,9 +178,12 @@ static bus_t g_rl = {
 static bus_t g_rh = {
    .name = "RH", .unit_prefix = "DB",
    .phys_base = 0x43010000UL, .uio_name = "pdp11disk-rh",
-   .buf_words = 256, .sector_bytes = 512, .max_units = 1,
+   .buf_words = 256, .sector_bytes = 512, .max_units = 2,
    .min_units = 1,
-   .unit_sectors = 0, .required = 0,
+   /* rh11.vhd puts the drive number in sd_addr(23:20): each RH drive is a
+    * 2^20-sector stripe of the request block number. max_units must match
+    * the core's rh_ndrives. */
+   .unit_sectors = 1048576, .required = 0,
    /* RP06: 19 tracks x 22 sectors = 418 sectors/cylinder, 815 cylinders */
    .ctrl = "RH11", .model = "RP06", .sectors_per_cyl = 418, .cyls = 815,
 };
