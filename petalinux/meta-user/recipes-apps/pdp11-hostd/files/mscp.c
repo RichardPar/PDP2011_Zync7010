@@ -71,6 +71,7 @@
 #include <time.h>
 #include <sys/eventfd.h>
 
+#include "pdpmem.h"
 #include "mscp.h"
 
 /* provided by pdp11-hostd.c */
@@ -106,8 +107,7 @@ int      find_uio(uint32_t phys, const char *name, char *devpath, size_t n);
 #define HS_INTPEND  0x02u
 #define HS_BUSY     0x08u
 
-#define PDP_MEM_BASE 0x1F800000UL
-#define PDP_MEM_SIZE 0x400000u
+/* PDP_MEM_SIZE and the two guest-memory windows: see pdpmem.h */
 
 #ifdef MSCP_TEST
 uint32_t mscp_test_rd(int r);
@@ -338,7 +338,7 @@ struct ring { uint32_t ba, lnt, idx; int ioff; };
 
 static struct {
     volatile uint32_t *regs;
-    volatile uint16_t *mem16;
+    pdpmem_t mem;
     int      uiofd, timerfd, stopfd;
     int      present;
     const drvtype_t *drv;
@@ -495,14 +495,14 @@ static uint16_t rdw(uint32_t ua)
 {
     uint32_t pa = ub_phys(ua);
     if (pa >= PDP_MEM_SIZE) { m.nxm = 1; return 0; }
-    return m.mem16[pa >> 1];
+    return pdpmem_rd(&m.mem, pa);
 }
 
 static void wrw(uint32_t ua, uint16_t v)
 {
     uint32_t pa = ub_phys(ua);
     if (pa >= PDP_MEM_SIZE) { m.nxm = 1; return; }
-    m.mem16[pa >> 1] = v;
+    pdpmem_wr(&m.mem, pa, v);
 }
 
 /* Bulk copies, one UNIBUS-map segment at a time. Return bytes NOT moved
@@ -517,7 +517,7 @@ static uint32_t mem_read(uint32_t ua, uint32_t n, uint8_t *dst)
         if (seg > n - done) seg = n - done;
         if (pa + seg > PDP_MEM_SIZE) return n - done;
         for (i = 0; i < seg; i += 2) {
-            uint16_t w = m.mem16[(pa + i) >> 1];
+            uint16_t w = pdpmem_rd(&m.mem, pa + i);
             dst[done + i] = (uint8_t)w;
             dst[done + i + 1] = (uint8_t)(w >> 8);
         }
@@ -536,7 +536,7 @@ static uint32_t mem_write(uint32_t ua, uint32_t n, const uint8_t *src)
         if (seg > n - done) seg = n - done;
         if (pa + seg > PDP_MEM_SIZE) return n - done;
         for (i = 0; i < seg; i += 2)
-            m.mem16[(pa + i) >> 1] = (uint16_t)(src[done + i] | (src[done + i + 1] << 8));
+            pdpmem_wr(&m.mem, pa + i, (uint16_t)(src[done + i] | (src[done + i + 1] << 8)));
         done += seg;
     }
     return 0;
@@ -1225,7 +1225,9 @@ void mscp_test_init(uint16_t *mem)
     const drvtype_t *drv = m.drv;
     memset(&m, 0, sizeof(m));
     m.drv = drv;
-    m.mem16 = mem;
+    m.mem.ddr = mem;            /* tests: one flat array, no block RAM */
+    m.mem.low = NULL;
+    m.mem.low_bytes = 0;
     m.stopfd = -1;
     m.present = 1;
     init_common();
@@ -1237,7 +1239,7 @@ int mscp_test_state(void) { return m.csta; }
 int mscp_setup(void)
 {
     char uiodev[64];
-    int memfd;
+    const char *what;
     const drvtype_t *drv = m.drv;
 
     memset(&m, 0, sizeof(m));
@@ -1257,14 +1259,12 @@ int mscp_setup(void)
         close(m.uiofd); m.uiofd = -1;
         return -1;
     }
-    memfd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (memfd < 0) { log_msg("MSCP: open /dev/mem: %s", strerror(errno)); return -1; }
-    m.mem16 = mmap(NULL, PDP_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, (off_t)PDP_MEM_BASE);
-    close(memfd);
-    if (m.mem16 == MAP_FAILED) {
-        log_msg("MSCP: mmap PDP-11 memory: %s", strerror(errno));
+    if (pdpmem_open(&m.mem, &what) < 0) {
+        log_msg("MSCP: %s: %s", what, strerror(errno));
         return -1;
     }
+    log_msg("MSCP: guest memory: %u KB block RAM at 0x%lx, rest in DDR at 0x%lx",
+            m.mem.low_bytes / 1024, PDP_LOWMEM_BASE, PDP_MEM_BASE);
     m.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     m.stopfd = eventfd(0, EFD_NONBLOCK);
 

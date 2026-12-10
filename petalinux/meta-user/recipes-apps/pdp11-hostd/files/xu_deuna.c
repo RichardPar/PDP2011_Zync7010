@@ -126,6 +126,7 @@
 #include <net/if.h>
 #include <linux/if_tun.h>
 
+#include "pdpmem.h"
 #include "xu_deuna.h"
 
 /* provided by pdp11-hostd.c */
@@ -252,12 +253,11 @@ int      find_uio(uint32_t phys, const char *name, char *devpath, size_t n);
  * Guest memory window
  * ------------------------------------------------------------------ */
 
-#define PDP_MEM_BASE 0x1F800000UL
+/* PDP_MEM_BASE / PDP_MEM_SIZE and the block-RAM low memory: see pdpmem.h */
 /* 256 KB: the full reach of an 18-bit DEUNA device address. There is no
  * unibus map in this core (mmu.vhd/unibus.vhd have no UBA map registers),
  * so a device address IS a physical address - the same constraint the
  * microcode already had through xubm.vhd, not a new one. */
-#define PDP_MEM_SIZE 0x400000u
 #define PDP_MEM_MASK (PDP_MEM_SIZE - 1u)
 
 /* UNIBUS map: 32 entries, each covering an 8 KB segment of the 18-bit UNIBUS
@@ -296,8 +296,7 @@ static struct {
     int      present;
     char     ifname[IFNAMSIZ];
 
-    volatile uint8_t  *mem8;
-    volatile uint16_t *mem16;
+    pdpmem_t mem;
 
     /* port state - names follow SIMH's xu_device so the two stay diffable */
     uint32_t pcbb;
@@ -426,12 +425,12 @@ static void learn_guest_ip(const uint8_t *buf, int len)
 
 static uint16_t pdp_rw(uint32_t a)
 {
-    return xu.mem16[(a & PDP_MEM_MASK) >> 1];
+    return pdpmem_rd(&xu.mem, a & PDP_MEM_MASK);
 }
 
 static void pdp_ww(uint32_t a, uint16_t v)
 {
-    xu.mem16[(a & PDP_MEM_MASK) >> 1] = v;
+    pdpmem_wr(&xu.mem, a & PDP_MEM_MASK, v);
 }
 
 /* Read n bytes of guest memory starting at byte address a (which may be
@@ -1687,7 +1686,7 @@ static void drain_tap(void)
 int xu_setup(const char *ifname)
 {
     char uiodev[64];
-    int memfd;
+    const char *what;
 
     memset(&xu, 0, sizeof(xu));
     xu.uiofd = xu.tapfd = xu.timerfd = -1;
@@ -1718,21 +1717,12 @@ int xu_setup(const char *ifname)
 
     /* The guest's own memory. See the file header for why this is Device
      * memory and what that forbids. */
-    memfd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (memfd < 0) {
-        log_msg("XU: open /dev/mem: %s - cannot reach PDP-11 memory", strerror(errno));
+    if (pdpmem_open(&xu.mem, &what) < 0) {
+        log_msg("XU: %s: %s - cannot reach PDP-11 memory", what, strerror(errno));
         return -1;
     }
-    xu.mem8 = mmap(NULL, PDP_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
-                   memfd, (off_t)PDP_MEM_BASE);
-    close(memfd);
-    if (xu.mem8 == MAP_FAILED) {
-        log_msg("XU: mmap PDP-11 memory at 0x%lx: %s", PDP_MEM_BASE, strerror(errno));
-        return -1;
-    }
-    xu.mem16 = (volatile uint16_t *)xu.mem8;
-    log_msg("XU: mapped %u KB of PDP-11 memory at 0x%lx -> %p",
-            PDP_MEM_SIZE / 1024, PDP_MEM_BASE, (void *)xu.mem8);
+    log_msg("XU: guest memory: %u KB block RAM at 0x%lx, rest of %u KB in DDR at 0x%lx",
+            xu.mem.low_bytes / 1024, PDP_LOWMEM_BASE, PDP_MEM_SIZE / 1024, PDP_MEM_BASE);
     /* Dump the guest's low core - addresses 0..17 are the trap vectors, so on
      * a booted machine these read as plausible PDP-11 addresses and PSWs, and
      * on a misaligned or wrong mapping they read as zeroes or noise. One line,

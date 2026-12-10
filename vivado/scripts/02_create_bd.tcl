@@ -1,5 +1,6 @@
 # 02_create_bd.tcl - PS7 (DDR3/MIO from the vendor dict) + FCLK0 (100 MHz,
-# ddr_mem's AXI/FSM clock) + FCLK1 (50 MHz, clk50mhz) + S_AXI_HP0 (32-bit,
+# AXI-Lite side) + FCLK1 (50 MHz, clk50mhz) + FCLK2 (142.857 MHz, ddr_mem's
+# FSM -> cpuclk, and the memory path) + S_AXI_HP0 (32-bit,
 # through an AXI4->AXI3 protocol converter) + zynq_top module-reference cell
 # + a PDP-11-only reset path (axi_gpio on M_AXI_GP0, ANDed with the normal
 # system reset - mirrors the earlier project's proven scoped-reset trick).
@@ -49,8 +50,10 @@ set_property -dict [list \
 
 # bring-up diagnostics (see zynq_top.vhd header) - read-only, 4 status bits
 set axi_gpio_dbg [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio axi_gpio_dbg]
+# 16 bits: [6:0] bring-up status, [15:8] block-RAM low-memory size in 8 KB
+# pages (zynq_top.vhd) - pdp11-hostd reads it
 set_property -dict [list \
-   CONFIG.C_GPIO_WIDTH {7} \
+   CONFIG.C_GPIO_WIDTH {16} \
    CONFIG.C_ALL_INPUTS {1} \
    CONFIG.C_IS_DUAL {0} \
 ] [get_bd_cells axi_gpio_dbg]
@@ -143,7 +146,7 @@ connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi
 set axi_interconn_expansion [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect axi_interconn_expansion]
 # M00 = RL disk backend, M01 = RH (RP06) disk backend, M02 = network
 # (xuaxi/pdp11-hostd) backend, M03 = XU port registers (xusoft), M04 = MSCP
-# port registers (mscp.vhd), M05 = spare for future PS-facing devices
+# port registers (mscp.vhd), M05 = low-memory block RAM (axi_bram_ctrl)
 set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {6}] [get_bd_cells axi_interconn_expansion]
 
 connect_bd_intf_net [get_bd_intf_pins axi_interconn_gp0/M05_AXI] [get_bd_intf_pins axi_interconn_expansion/S00_AXI]
@@ -156,11 +159,31 @@ foreach mi {M00 M01 M02 M03 M04 M05} {
    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins axi_interconn_expansion/${mi}_ACLK]
    connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi_interconn_expansion/${mi}_ARESETN]
 }
-# M05's own AXI data pins stay unconnected (no address assigned) until a
-# future device claims one - the interconnect IP still requires every
-# enabled master port's clock/reset wired regardless, or validate_bd_design
-# errors on "clock pins not connected to a valid clock source" even for a
-# port nothing is using yet.
+
+# --- low-memory block RAM: the bottom 128 KB of PDP-11 physical memory lives
+# in a true-dual-port block RAM instead of DDR3. Port A belongs to ddr_mem
+# (zynq_top_0/lowmem, on aclk = FCLK2) and has a fixed 3-cycle read with no
+# AXI round trip; port B is the PS's view of the same memory through
+# axi_bram_ctrl at 0x40000000, for pdp11-hostd's direct guest-memory
+# accesses (MSCP, XU). 128 KB because the controller's window has to be a
+# power of two and 256 KB would need 64 BRAM36 tiles (the 7010 has 60).
+# KEEP the range IN STEP with LOWMEM_BYTES / MEM_SIZE in zynq_top.vhd. ---
+set lowmem_ctrl [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_bram_ctrl lowmem_ctrl]
+set_property -dict [list \
+   CONFIG.PROTOCOL {AXI4} \
+   CONFIG.DATA_WIDTH {32} \
+   CONFIG.SINGLE_PORT_BRAM {1} \
+   CONFIG.ECC_TYPE {0} \
+] [get_bd_cells lowmem_ctrl]
+set lowmem_bram [create_bd_cell -type ip -vlnv xilinx.com:ip:blk_mem_gen lowmem_bram]
+set_property -dict [list \
+   CONFIG.Memory_Type {True_Dual_Port_RAM} \
+] [get_bd_cells lowmem_bram]
+
+connect_bd_intf_net [get_bd_intf_pins axi_interconn_expansion/M05_AXI] [get_bd_intf_pins lowmem_ctrl/S_AXI]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins lowmem_ctrl/s_axi_aclk]
+connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins lowmem_ctrl/s_axi_aresetn]
+connect_bd_intf_net [get_bd_intf_pins lowmem_ctrl/BRAM_PORTA] [get_bd_intf_pins lowmem_bram/BRAM_PORTB]
 
 set reset_inv [create_bd_cell -type ip -vlnv xilinx.com:ip:util_vector_logic reset_inv]
 set_property -dict [list CONFIG.C_SIZE {1} CONFIG.C_OPERATION {not}] [get_bd_cells reset_inv]
@@ -186,7 +209,7 @@ connect_bd_net [get_bd_ports reset_btn_n] [get_bd_pins reset_and2/Op2]
 
 # --- zynq_top (module reference) ---
 set zynq_top_0 [create_bd_cell -type module -reference zynq_top zynq_top_0]
-connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_pins zynq_top_0/aclk]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK2] [get_bd_pins zynq_top_0/aclk]
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK1] [get_bd_pins zynq_top_0/clk50mhz]
 connect_bd_net [get_bd_pins reset_and2/Res] [get_bd_pins zynq_top_0/aresetn]
 
@@ -197,6 +220,7 @@ foreach p {uart_tx uart_rx sd_cs sd_mosi sd_sclk sd_miso led_n neo_dout} {
    make_bd_pins_external -name $p [get_bd_pins zynq_top_0/$p]
 }
 connect_bd_net [get_bd_pins zynq_top_0/dbg_status] [get_bd_pins axi_gpio_dbg/gpio_io_i]
+connect_bd_intf_net [get_bd_intf_pins zynq_top_0/lowmem] [get_bd_intf_pins lowmem_bram/BRAM_PORTA]
 
 # back-to-back serial links between each 16550 and zynq_top_0's serN pins
 # (internal nets - the extra consoles never reach physical pins), plus the
@@ -269,9 +293,16 @@ set_property -dict [list \
 connect_bd_intf_net [get_bd_intf_pins zynq_top_0/m_axi] [get_bd_intf_pins axi_protocol_convert_0/S_AXI]
 connect_bd_intf_net [get_bd_intf_pins axi_protocol_convert_0/M_AXI] [get_bd_intf_pins processing_system7_0/S_AXI_HP0]
 
-connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_pins processing_system7_0/S_AXI_HP0_ACLK]
-connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_pins axi_protocol_convert_0/aclk]
-connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi_protocol_convert_0/aresetn]
+# The memory path runs on its own, faster FCLK2: ddr_mem (zynq_top_0/aclk)
+# makes cpuclk from it, so every fabric-side step of a PDP-11 memory access
+# gets shorter. It has its own proc_sys_reset, synchronous to FCLK2.
+set proc_sys_reset2 [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset proc_sys_reset2]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK2]    [get_bd_pins proc_sys_reset2/slowest_sync_clk]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_RESET0_N] [get_bd_pins proc_sys_reset2/ext_reset_in]
+
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK2] [get_bd_pins processing_system7_0/S_AXI_HP0_ACLK]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK2] [get_bd_pins axi_protocol_convert_0/aclk]
+connect_bd_net [get_bd_pins proc_sys_reset2/peripheral_aresetn] [get_bd_pins axi_protocol_convert_0/aresetn]
 
 # --- address assignment ---
 # zynq_top_0's AXI master (ddr_mem.vhd) needs the HP0 DDR segment mapped so
@@ -327,6 +358,10 @@ assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0
 set mscp_seg [get_bd_addr_segs -of_objects [get_bd_intf_pins zynq_top_0/mscp_s_axi]]
 assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
    $mscp_seg -offset 0x43040000 -range 64K -force
+
+# low-memory block RAM (PS side) at 0x40000000, 128 KB - see above
+assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
+   [get_bd_addr_segs lowmem_ctrl/S_AXI/Mem0] -offset 0x40000000 -range 128K -force
 
 validate_bd_design
 save_bd_design

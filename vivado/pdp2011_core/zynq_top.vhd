@@ -53,8 +53,8 @@ use work.pdp2011.all;
 
 entity zynq_top is
    port(
-      aclk      : in  std_logic;                      -- FCLK0, e.g. 100 MHz - AXI/ddr_mem FSM clock
-      aresetn   : in  std_logic;                       -- active-low, from PS reset
+      aclk      : in  std_logic;                      -- FCLK2, ~143 MHz - ddr_mem FSM + S_AXI_HP0 clock (cpuclk is made from it)
+      aresetn   : in  std_logic;                       -- active-low; FCLK0-domain + button, synchronised to aclk below
 
       clk50mhz  : in  std_logic;                       -- FCLK1, ~50 MHz - KL11 baud + sdspi bit clock
 
@@ -94,7 +94,21 @@ entity zynq_top is
       -- whether the CPU reaches ANY memory reference at all (ifetch
       -- specifically never toggled - was it stuck before even that, e.g.
       -- looping in NPR/DMA arbitration?)
-      dbg_status : out std_logic_vector(6 downto 0);
+      -- [15:8] = size of the block-RAM low memory, in 8 KB pages (0 = none;
+      -- every older bitstream reads 0 here, the GPIO being narrower) -
+      -- pdp11-hostd reads it to know which guest addresses it must reach
+      -- through the axi_bram_ctrl window instead of DDR.
+      dbg_status : out std_logic_vector(15 downto 0);
+
+      -- low-memory block RAM, port A (to blk_mem_gen in the block design;
+      -- the PS reaches port B through axi_bram_ctrl) - see ddr_mem.vhd
+      lowmem_clk  : out std_logic;
+      lowmem_rst  : out std_logic;
+      lowmem_en   : out std_logic;
+      lowmem_we   : out std_logic_vector(3 downto 0);
+      lowmem_addr : out std_logic_vector(31 downto 0);
+      lowmem_din  : out std_logic_vector(31 downto 0);
+      lowmem_dout : in  std_logic_vector(31 downto 0);
 
       -- 8x8 WS2812 ("NeoPixel") front panel - a PDP-11 "blinkenlights" console.
       -- Single data wire; all drive logic is in the architecture. Logical
@@ -277,6 +291,38 @@ end zynq_top;
 
 architecture implementation of zynq_top is
 
+   -- Tell the block design which clock each AXI interface belongs to. Without
+   -- these it inferred them all onto aclk - harmless while every clock was
+   -- FCLK0, but aclk is now FCLK2 (memory path only) and the device-bridge
+   -- slaves stay on FCLK0 via their own *_s_axi_aclk pins. (They have to
+   -- be here in the architecture: Vivado's module-reference parser misreads
+   -- them in the entity.)
+   attribute X_INTERFACE_INFO : string;
+   attribute X_INTERFACE_PARAMETER : string;
+   -- the low-memory port is a Xilinx BRAM master, sized to match
+   -- LOWMEM_BYTES below and the axi_bram_ctrl range in 02_create_bd.tcl
+   attribute X_INTERFACE_INFO of lowmem_clk  : signal is "xilinx.com:interface:bram:1.0 lowmem CLK";
+   attribute X_INTERFACE_INFO of lowmem_rst  : signal is "xilinx.com:interface:bram:1.0 lowmem RST";
+   attribute X_INTERFACE_INFO of lowmem_en   : signal is "xilinx.com:interface:bram:1.0 lowmem EN";
+   attribute X_INTERFACE_INFO of lowmem_we   : signal is "xilinx.com:interface:bram:1.0 lowmem WE";
+   attribute X_INTERFACE_INFO of lowmem_addr : signal is "xilinx.com:interface:bram:1.0 lowmem ADDR";
+   attribute X_INTERFACE_INFO of lowmem_din  : signal is "xilinx.com:interface:bram:1.0 lowmem DIN";
+   attribute X_INTERFACE_INFO of lowmem_dout : signal is "xilinx.com:interface:bram:1.0 lowmem DOUT";
+   attribute X_INTERFACE_PARAMETER of lowmem_clk : signal is
+      "XIL_INTERFACENAME lowmem, MASTER_TYPE BRAM_CTRL, MEM_SIZE 131072, MEM_WIDTH 32, MEM_ECC NONE, READ_WRITE_MODE READ_WRITE, READ_LATENCY 1";
+   attribute X_INTERFACE_INFO of aclk : signal is "xilinx.com:signal:clock:1.0 aclk CLK";
+   attribute X_INTERFACE_PARAMETER of aclk : signal is "ASSOCIATED_BUSIF m_axi";
+   attribute X_INTERFACE_INFO of disk_s_axi_aclk : signal is "xilinx.com:signal:clock:1.0 disk_s_axi_aclk CLK";
+   attribute X_INTERFACE_PARAMETER of disk_s_axi_aclk : signal is "ASSOCIATED_BUSIF disk_s_axi, ASSOCIATED_RESET disk_s_axi_aresetn";
+   attribute X_INTERFACE_INFO of rh_disk_s_axi_aclk : signal is "xilinx.com:signal:clock:1.0 rh_disk_s_axi_aclk CLK";
+   attribute X_INTERFACE_PARAMETER of rh_disk_s_axi_aclk : signal is "ASSOCIATED_BUSIF rh_disk_s_axi, ASSOCIATED_RESET rh_disk_s_axi_aresetn";
+   attribute X_INTERFACE_INFO of net_s_axi_aclk : signal is "xilinx.com:signal:clock:1.0 net_s_axi_aclk CLK";
+   attribute X_INTERFACE_PARAMETER of net_s_axi_aclk : signal is "ASSOCIATED_BUSIF net_s_axi, ASSOCIATED_RESET net_s_axi_aresetn";
+   attribute X_INTERFACE_INFO of xu_s_axi_aclk : signal is "xilinx.com:signal:clock:1.0 xu_s_axi_aclk CLK";
+   attribute X_INTERFACE_PARAMETER of xu_s_axi_aclk : signal is "ASSOCIATED_BUSIF xu_s_axi, ASSOCIATED_RESET xu_s_axi_aresetn";
+   attribute X_INTERFACE_INFO of mscp_s_axi_aclk : signal is "xilinx.com:signal:clock:1.0 mscp_s_axi_aclk CLK";
+   attribute X_INTERFACE_PARAMETER of mscp_s_axi_aclk : signal is "ASSOCIATED_BUSIF mscp_s_axi, ASSOCIATED_RESET mscp_s_axi_aresetn";
+
    -- Master enable for XU networking (the embedded DEUNA microcode engine
    -- in xu.vhd + xuaxi.vhd's AXI-Lite "virtual ESP32" backend, served by
    -- pdp11-hostd on the PS - see docs/xu-networking-plan.md). A single flag
@@ -331,6 +377,20 @@ architecture implementation of zynq_top is
    signal cpuclk   : std_logic;
    signal cpureset : std_logic;
 
+   -- size of the block-RAM low memory; KEEP IN STEP with MEM_SIZE above and
+   -- the axi_bram_ctrl range in 02_create_bd.tcl
+   constant LOWMEM_BYTES : integer := 131072;
+   signal diag_status : std_logic_vector(6 downto 0);
+
+   -- aresetn comes from the FCLK0 domain (proc_sys_reset0 ANDed with the
+   -- reset GPIO and the U15 button), but aclk is FCLK2: synchronise it
+   -- before ddr_mem / bringup_diag use it as a synchronous reset
+   signal aresetn_meta : std_logic := '0';
+   signal aresetn_s    : std_logic := '0';
+   attribute ASYNC_REG : string;
+   attribute ASYNC_REG of aresetn_meta : signal is "TRUE";
+   attribute ASYNC_REG of aresetn_s    : signal is "TRUE";
+
    signal brg_ready   : std_logic;
    signal brg_attempt : std_logic;
 
@@ -341,6 +401,14 @@ architecture implementation of zynq_top is
    signal seen_dmawr : std_logic;
 
 begin
+
+   process(aclk)
+   begin
+      if rising_edge(aclk) then
+         aresetn_meta <= aresetn;
+         aresetn_s    <= aresetn_meta;
+      end if;
+   end process;
 
    -- unibus's 22-bit address bus is exactly 4 MB, the whole physical space -
    -- always RAM- or I/O-page-decoded internally, nothing to gate here
@@ -548,8 +616,9 @@ begin
       generic map(
          ddr_base => x"1F800000",
          -- cpuclk shape; KEEP IN STEP with scripts/pdp2011_timing.xdc
-         min_high_cycles => 3,
-         min_low_cycles  => 1
+         min_high_cycles => 4,
+         min_low_cycles  => 2,
+         lowmem_bytes    => LOWMEM_BYTES
       )
       port map(
          addr          => addr,
@@ -567,7 +636,15 @@ begin
          o_attempt => brg_attempt,
 
          aclk    => aclk,
-         aresetn => aresetn,
+         aresetn => aresetn_s,
+
+         bram_clk  => lowmem_clk,
+         bram_rst  => lowmem_rst,
+         bram_en   => lowmem_en,
+         bram_we   => lowmem_we,
+         bram_addr => lowmem_addr,
+         bram_din  => lowmem_din,
+         bram_dout => lowmem_dout,
 
          m_axi_awaddr  => m_axi_awaddr,
          m_axi_awvalid => m_axi_awvalid,
@@ -645,7 +722,7 @@ begin
          clk50mhz => clk50mhz,
          cpuclk   => cpuclk,
          aclk     => aclk,
-         aresetn  => aresetn,
+         aresetn  => aresetn_s,
          ifetch   => ifetch,
 
          seen_devrd => seen_devrd,
@@ -653,7 +730,11 @@ begin
          seen_dmawr => seen_dmawr,
 
          led_n      => led_n,
-         dbg_status => dbg_status
+         dbg_status => diag_status
       );
+
+   dbg_status(6 downto 0)  <= diag_status;
+   dbg_status(7)           <= '0';
+   dbg_status(15 downto 8) <= conv_std_logic_vector(LOWMEM_BYTES / 8192, 8);
 
 end implementation;

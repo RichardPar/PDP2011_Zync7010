@@ -44,12 +44,12 @@ $(LIB): httpd.o
 # translation unit rather than more of pdp11-hostd.c: it is a self-contained
 # device implementation with one small interface, and keeping it separate is
 # what makes it diffable against SIMH's pdp11_xu.c, which it derives from.
-xu_deuna.o: xu_deuna.c xu_deuna.h
+xu_deuna.o: xu_deuna.c xu_deuna.h pdpmem.h
 	$(CC) $(CFLAGS) -pthread -c -o $@ $<
 
 # The software MSCP disk controller (UQSSP port + MSCP command set), derived
 # from SIMH's pdp11_rq.c - see mscp.c.
-mscp.o: mscp.c mscp.h
+mscp.o: mscp.c mscp.h pdpmem.h
 	$(CC) $(CFLAGS) -pthread -c -o $@ $<
 
 $(PROG): pdp11-hostd.c www_data.h httpd.h xu_deuna.h xu_deuna.o mscp.h mscp.o $(LIB)

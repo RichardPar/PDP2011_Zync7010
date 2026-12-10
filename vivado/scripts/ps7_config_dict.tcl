@@ -797,6 +797,9 @@ set ps7_config_dict [list \
 # This project's overrides on top of the vendor base:
 #   - FCLK0 -> 100 MHz (ddr_mem.vhd's AXI/FSM clock)
 #   - FCLK1 -> 50 MHz, newly enabled (clk50mhz: KL11 baud + sdspi bit clock)
+#   - FCLK2 -> 142.857 MHz (IO PLL 1000 / 7), newly enabled: ddr_mem's FSM,
+#     the protocol converter and S_AXI_HP0 only - the AXI-Lite side stays on
+#     FCLK0, so the 16550s' clock (and the device tree) is unaffected
 #   - S_AXI_HP0 enabled, 32-bit (ddr_mem.vhd's AXI4 master, DDR3 main memory)
 #   - EN_RST0_PORT enabled (FCLK_RESET0_N -> proc_sys_reset0's ext_reset_in)
 set ps7_config_overrides [list \
@@ -811,6 +814,12 @@ set ps7_config_overrides [list \
    CONFIG.PCW_FPGA1_PERIPHERAL_FREQMHZ {50} \
    CONFIG.PCW_EN_CLK1_PORT {1} \
    CONFIG.PCW_FPGA_FCLK1_ENABLE {1} \
+   CONFIG.PCW_FCLK2_PERIPHERAL_CLKSRC {IO PLL} \
+   CONFIG.PCW_FCLK2_PERIPHERAL_DIVISOR0 {7} \
+   CONFIG.PCW_FCLK2_PERIPHERAL_DIVISOR1 {1} \
+   CONFIG.PCW_FPGA2_PERIPHERAL_FREQMHZ {142.857143} \
+   CONFIG.PCW_EN_CLK2_PORT {1} \
+   CONFIG.PCW_FPGA_FCLK2_ENABLE {1} \
    CONFIG.PCW_USE_S_AXI_HP0 {1} \
    CONFIG.PCW_S_AXI_HP0_DATA_WIDTH {32} \
    CONFIG.PCW_EN_RST0_PORT {1} \

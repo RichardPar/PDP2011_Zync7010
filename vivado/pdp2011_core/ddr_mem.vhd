@@ -62,7 +62,16 @@ entity ddr_mem is
       -- constrains cpuclk from these same two numbers - change one, change
       -- the other, or the timing report means nothing.
       min_high_cycles : integer := 4;
-      min_low_cycles  : integer := 4
+      min_low_cycles  : integer := 4;
+
+      -- Fast low memory: physical PDP-11 addresses below lowmem_bytes are
+      -- served from block RAM on the bram_* port instead of from DDR3, with
+      -- a fixed 3-aclk read and no AXI round trip. 0 = none (everything goes
+      -- to DDR). The PS reaches the same block RAM through its other port
+      -- (axi_bram_ctrl at 0x40000000), so pdp11-hostd's direct guest-memory
+      -- accesses (MSCP, XU) must go there for these addresses - it learns
+      -- the size from the dbg GPIO (zynq_top.vhd), never by assumption.
+      lowmem_bytes    : integer := 0
    );
    port(
       -- PDP-11 memory bus (unibus.vhd side)
@@ -82,8 +91,18 @@ entity ddr_mem is
       o_attempt     : out std_logic;
 
       -- AXI-domain clock/reset
-      aclk          : in  std_logic;    -- e.g. FCLK0, 100 MHz
+      aclk          : in  std_logic;    -- FCLK2 (see zynq_top.vhd)
       aresetn       : in  std_logic;
+
+      -- low-memory block RAM, port A (Xilinx BRAM-controller convention:
+      -- byte address, 32-bit data, per-byte write enables, read latency 1)
+      bram_clk      : out std_logic;
+      bram_rst      : out std_logic;
+      bram_en       : out std_logic;
+      bram_we       : out std_logic_vector(3 downto 0);
+      bram_addr     : out std_logic_vector(31 downto 0);
+      bram_din      : out std_logic_vector(31 downto 0);   -- write data, to the RAM
+      bram_dout     : in  std_logic_vector(31 downto 0);   -- read data, from the RAM
 
       -- AXI4 master, single-beat only (AxLEN tied to 0) - routed through an
       -- AXI4->AXI3 protocol converter to S_AXI_HP0 at the BD level, since
@@ -135,6 +154,8 @@ architecture implementation of ddr_mem is
       st_read_settle,-- one full aclk cycle: dati already latched, cpuclk still low
       st_waddr,      -- AWVALID/WVALID asserted, waiting AWREADY/WREADY (independently)
       st_wresp,      -- waiting BVALID
+      st_bram_rd1,   -- low memory: the block RAM registers the address
+      st_bram_rd2,   -- low memory: read data valid, latch it into dati
       st_rise,       -- cpuclk <= '1'
       st_high        -- minimum-high counter running
    );
@@ -154,6 +175,16 @@ architecture implementation of ddr_mem is
 
    signal axi_word_addr : std_logic_vector(31 downto 0);
 
+   -- write data and byte strobes for the current cycle, laid out on the
+   -- 32-bit word (shared by the AXI and the block RAM write paths)
+   signal wdata_c : std_logic_vector(31 downto 0);
+   signal wstrb_c : std_logic_vector(3 downto 0);
+
+   signal low_hit : std_logic;
+
+   signal bram_en_i : std_logic := '0';
+   signal bram_we_i : std_logic_vector(3 downto 0) := "0000";
+
 begin
 
    cpuclk   <= cpuclk_i;
@@ -162,6 +193,21 @@ begin
    o_attempt <= attempt;
 
    axi_word_addr <= ddr_base + ("0000000000" & addr(21 downto 2) & "00");
+
+   wdata_c <= x"0000" & dato when addr(1) = '0' else dato & x"0000";
+   wstrb_c <= "0001" when addr(1) = '0' and control_datob = '1' and addr(0) = '0'
+         else "0010" when addr(1) = '0' and control_datob = '1' and addr(0) = '1'
+         else "0011" when addr(1) = '0'
+         else "0100" when control_datob = '1' and addr(0) = '0'
+         else "1000" when control_datob = '1' and addr(0) = '1'
+         else "1100";
+
+   low_hit <= '1' when lowmem_bytes > 0 and conv_integer(addr) < lowmem_bytes else '0';
+
+   bram_clk <= aclk;
+   bram_rst <= '0';
+   bram_en  <= bram_en_i;
+   bram_we  <= bram_we_i;
 
    -- fixed AXI4 master boilerplate for a 4-byte, single-beat, non-cacheable
    -- transfer - identical on every op, so tie once outside the FSM
@@ -201,6 +247,8 @@ begin
             -- bug). Draining here lets the PDP-11-only reset restart cleanly.
             m_axi_bready  <= '1';
             m_axi_rready  <= '1';
+            bram_en_i     <= '0';
+            bram_we_i     <= "0000";
 
          else
             case state is
@@ -234,48 +282,53 @@ begin
 
                when st_sample =>
                   if cpureset_i = '0' and addr_match = '1' and control_dati = '1' then
-                     attempt       <= '1';
-                     m_axi_araddr  <= axi_word_addr;
-                     m_axi_arvalid <= '1';
-                     state         <= st_raddr;
+                     attempt <= '1';
+                     if low_hit = '1' then
+                        bram_addr <= "0000000000" & addr(21 downto 2) & "00";
+                        bram_en_i <= '1';
+                        bram_we_i <= "0000";
+                        state     <= st_bram_rd1;
+                     else
+                        m_axi_araddr  <= axi_word_addr;
+                        m_axi_arvalid <= '1';
+                        state         <= st_raddr;
+                     end if;
                   elsif cpureset_i = '0' and addr_match = '1' and control_dato = '1' then
                      attempt <= '1';
-                     if addr(1) = '0' then
-                        m_axi_wdata(15 downto 0) <= dato;
-                        m_axi_wdata(31 downto 16) <= (others => '0');
-                        if control_datob = '1' then
-                           if addr(0) = '0' then
-                              m_axi_wstrb <= "0001";
-                           else
-                              m_axi_wstrb <= "0010";
-                           end if;
-                        else
-                           m_axi_wstrb <= "0011";
-                        end if;
+                     if low_hit = '1' then
+                        -- the block RAM writes on the next edge, which is
+                        -- st_rise's - st_rise drops the enable again
+                        bram_addr <= "0000000000" & addr(21 downto 2) & "00";
+                        bram_din  <= wdata_c;
+                        bram_en_i <= '1';
+                        bram_we_i <= wstrb_c;
+                        state     <= st_rise;
                      else
-                        m_axi_wdata(31 downto 16) <= dato;
-                        m_axi_wdata(15 downto 0) <= (others => '0');
-                        if control_datob = '1' then
-                           if addr(0) = '0' then
-                              m_axi_wstrb <= "0100";
-                           else
-                              m_axi_wstrb <= "1000";
-                           end if;
-                        else
-                           m_axi_wstrb <= "1100";
-                        end if;
+                        m_axi_wdata   <= wdata_c;
+                        m_axi_wstrb   <= wstrb_c;
+                        m_axi_awaddr  <= axi_word_addr;
+                        m_axi_awvalid <= '1';
+                        m_axi_wvalid  <= '1';
+                        awready_seen  <= '0';
+                        wready_seen   <= '0';
+                        state         <= st_waddr;
                      end if;
-                     m_axi_awaddr  <= axi_word_addr;
-                     m_axi_awvalid <= '1';
-                     m_axi_wvalid  <= '1';
-                     awready_seen  <= '0';
-                     wready_seen   <= '0';
-                     state         <= st_waddr;
                   else
                      state <= st_rise;
                   end if;
 
-               -- read address phase
+               when st_bram_rd1 =>
+                  bram_en_i <= '0';
+                  state     <= st_bram_rd2;
+
+               when st_bram_rd2 =>
+                  if addr(1) = '0' then
+                     dati_i <= bram_dout(15 downto 0);
+                  else
+                     dati_i <= bram_dout(31 downto 16);
+                  end if;
+                  state <= st_read_settle;
+
                when st_raddr =>
                   if m_axi_arready = '1' then
                      m_axi_arvalid <= '0';
@@ -326,6 +379,8 @@ begin
                   end if;
 
                when st_rise =>
+                  bram_en_i <= '0';
+                  bram_we_i <= "0000";
                   cpuclk_i <= '1';
                   half_cnt <= 0;
                   state    <= st_high;

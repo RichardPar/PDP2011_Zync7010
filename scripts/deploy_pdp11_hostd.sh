@@ -15,7 +15,9 @@ REPO="$(cd "$HERE/.." && pwd)"
 BIN="$REPO/deploy/pdp11-hostd"
 LOG=/var/log/pdp11-hostd.log
 
-BOARD=petalinux@192.168.10.185
+# Board address moves with DHCP; override without editing:
+#   BOARD=petalinux@<ip> ./scripts/deploy_pdp11_hostd.sh
+BOARD=${BOARD:-petalinux@192.168.10.185}
 PW=123456
 SSHOPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10"
 
@@ -41,6 +43,10 @@ echo "### install binary, restart the daemon"
 sshpass -p "$PW" ssh $SSHOPT "$BOARD" "echo $PW | sudo -S bash -c '
   cp -f /tmp/pdp11-hostd.new /usr/bin/pdp11-hostd
   chmod 755 /usr/bin/pdp11-hostd
+  # flush to the SD card now: a power cycle before writeback once left the
+  # binary 0 bytes long and the board looking dead
+  sync; sync
+  md5sum /tmp/pdp11-hostd.new /usr/bin/pdp11-hostd
   rm -f $LOG
 
   # stop any running daemon. SIGTERM first, then SIGKILL - a daemon blocked in
