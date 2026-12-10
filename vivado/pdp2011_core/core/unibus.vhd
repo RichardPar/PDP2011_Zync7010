@@ -53,6 +53,7 @@ entity unibus is
 -- only - lets the front panel color-code disk activity by controller (RL02
 -- vs RP06) without needing the address/data too. Sourced from whichever of
 -- rh0's two busmaster interfaces is actually active (see have_rh70 below).
+      dbg_mscp_act : out std_logic;                                   -- MSCP activity toggle
       dbg_dma_rh_wr : out std_logic;                                  -- RH11 DMA write strobe
 
 -- rl controller
@@ -189,6 +190,30 @@ entity unibus is
       xu_s_axi_rvalid  : out std_logic;
       xu_s_axi_rready  : in  std_logic := '0';
       xu_irq           : out std_logic;
+
+-- MSCP disk controller (UDA50-compatible port, o"772150") as a SOFTWARE
+-- controller: mscp.vhd carries IP/SA + BR5, pdp11-hostd does the rest.
+      have_mscp : in integer range 0 to 1 := 0;
+      mscp_s_axi_aclk    : in  std_logic := '0';
+      mscp_s_axi_aresetn : in  std_logic := '1';
+      mscp_s_axi_awaddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      mscp_s_axi_awvalid : in  std_logic := '0';
+      mscp_s_axi_awready : out std_logic;
+      mscp_s_axi_wdata   : in  std_logic_vector(31 downto 0) := (others => '0');
+      mscp_s_axi_wstrb   : in  std_logic_vector(3 downto 0) := (others => '0');
+      mscp_s_axi_wvalid  : in  std_logic := '0';
+      mscp_s_axi_wready  : out std_logic;
+      mscp_s_axi_bresp   : out std_logic_vector(1 downto 0);
+      mscp_s_axi_bvalid  : out std_logic;
+      mscp_s_axi_bready  : in  std_logic := '0';
+      mscp_s_axi_araddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      mscp_s_axi_arvalid : in  std_logic := '0';
+      mscp_s_axi_arready : out std_logic;
+      mscp_s_axi_rdata   : out std_logic_vector(31 downto 0);
+      mscp_s_axi_rresp   : out std_logic_vector(1 downto 0);
+      mscp_s_axi_rvalid  : out std_logic;
+      mscp_s_axi_rready  : in  std_logic := '0';
+      mscp_irq           : out std_logic;
 
 -- kl11, console ports
       have_kl11 : in integer range 0 to 4 := 1;                      -- conditional compilation - number of kl11 controllers to include. Should normally be at least 1
@@ -744,6 +769,49 @@ component xusoft is
    );
 end component;
 
+component mscp is
+   port(
+      base_addr : in std_logic_vector(17 downto 0);
+      br : out std_logic;
+      bg : in std_logic;
+      int_vector : out std_logic_vector(8 downto 0);
+      bus_addr_match : out std_logic;
+      bus_addr : in std_logic_vector(17 downto 0);
+      bus_dati : out std_logic_vector(15 downto 0);
+      bus_dato : in std_logic_vector(15 downto 0);
+      bus_control_dati : in std_logic;
+      bus_control_dato : in std_logic;
+      bus_control_datob : in std_logic;
+      s_axi_aclk    : in  std_logic := '0';
+      s_axi_aresetn : in  std_logic := '1';
+      s_axi_awaddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      s_axi_awvalid : in  std_logic := '0';
+      s_axi_awready : out std_logic;
+      s_axi_wdata   : in  std_logic_vector(31 downto 0) := (others => '0');
+      s_axi_wstrb   : in  std_logic_vector(3 downto 0) := (others => '0');
+      s_axi_wvalid  : in  std_logic := '0';
+      s_axi_wready  : out std_logic;
+      s_axi_bresp   : out std_logic_vector(1 downto 0);
+      s_axi_bvalid  : out std_logic;
+      s_axi_bready  : in  std_logic := '0';
+      s_axi_araddr  : in  std_logic_vector(15 downto 0) := (others => '0');
+      s_axi_arvalid : in  std_logic := '0';
+      s_axi_arready : out std_logic;
+      s_axi_rdata   : out std_logic_vector(31 downto 0);
+      s_axi_rresp   : out std_logic_vector(1 downto 0);
+      s_axi_rvalid  : out std_logic;
+      s_axi_rready  : in  std_logic := '0';
+      irq : out std_logic;
+      activity : out std_logic;
+      ubm_index : out std_logic_vector(4 downto 0);
+      ubm_data : in std_logic_vector(21 downto 0) := (others => '0');
+      ubm_enable : in std_logic := '0';
+      have_mscp : in integer range 0 to 1 := 0;
+      nclk : in std_logic;
+      reset : in std_logic
+   );
+end component;
+
 component dr11c is
    port(
       base_addr : in std_logic_vector(17 downto 0);
@@ -1079,6 +1147,7 @@ type br5_states is (
    br5_rh0,
    br5_xu0,
    br5_xus0,
+   br5_mscp0,
    br5_rl0,
    br5_rk0,
    br5_dr11c0,
@@ -1241,6 +1310,15 @@ signal xus0_dati : std_logic_vector(15 downto 0);
 signal ubm_index : std_logic_vector(4 downto 0);
 signal ubm_data : std_logic_vector(21 downto 0);
 signal ubm_enable : std_logic;
+
+-- mscp0: software MSCP port registers, with its own UNIBUS map tap
+signal mscp0_bg : std_logic;
+signal mscp0_br : std_logic;
+signal mscp0_ivec : std_logic_vector(8 downto 0);
+signal mscp0_addr_match : std_logic;
+signal mscp0_dati : std_logic_vector(15 downto 0);
+signal ubm2_index : std_logic_vector(4 downto 0);
+signal ubm2_data : std_logic_vector(21 downto 0);
 
 signal dr11c0_addr_match : std_logic;
 signal dr11c0_dati : std_logic_vector(15 downto 0);
@@ -1586,6 +1664,8 @@ begin
       ubm_index => ubm_index,
       ubm_data => ubm_data,
       ubm_enable => ubm_enable,
+      ubm2_index => ubm2_index,
+      ubm2_data => ubm2_data,
 
       psw => cpu_psw,
       id => cpu_id,
@@ -2183,6 +2263,54 @@ begin
       ubm_enable => ubm_enable,
 
       have_xu_soft => have_xu_soft,
+
+      nclk => nclk,
+      reset => reset
+   );
+
+   mscp0: mscp port map(
+      base_addr => o"772150",
+
+      br => mscp0_br,
+      bg => mscp0_bg,
+      int_vector => mscp0_ivec,
+
+      bus_addr_match => mscp0_addr_match,
+      bus_addr => unibus_addr,
+      bus_dati => mscp0_dati,
+      bus_dato => unibus_dato,
+      bus_control_dati => unibus_control_dati,
+      bus_control_dato => unibus_control_dato,
+      bus_control_datob => unibus_control_datob,
+
+      s_axi_aclk     => mscp_s_axi_aclk,
+      s_axi_aresetn  => mscp_s_axi_aresetn,
+      s_axi_awaddr   => mscp_s_axi_awaddr,
+      s_axi_awvalid  => mscp_s_axi_awvalid,
+      s_axi_awready  => mscp_s_axi_awready,
+      s_axi_wdata    => mscp_s_axi_wdata,
+      s_axi_wstrb    => mscp_s_axi_wstrb,
+      s_axi_wvalid   => mscp_s_axi_wvalid,
+      s_axi_wready   => mscp_s_axi_wready,
+      s_axi_bresp    => mscp_s_axi_bresp,
+      s_axi_bvalid   => mscp_s_axi_bvalid,
+      s_axi_bready   => mscp_s_axi_bready,
+      s_axi_araddr   => mscp_s_axi_araddr,
+      s_axi_arvalid  => mscp_s_axi_arvalid,
+      s_axi_arready  => mscp_s_axi_arready,
+      s_axi_rdata    => mscp_s_axi_rdata,
+      s_axi_rresp    => mscp_s_axi_rresp,
+      s_axi_rvalid   => mscp_s_axi_rvalid,
+      s_axi_rready   => mscp_s_axi_rready,
+
+      irq => mscp_irq,
+      activity => dbg_mscp_act,
+
+      ubm_index => ubm2_index,
+      ubm_data => ubm2_data,
+      ubm_enable => ubm_enable,
+
+      have_mscp => have_mscp,
 
       nclk => nclk,
       reset => reset
@@ -2793,6 +2921,7 @@ begin
       else rh0_dati when rh0_addr_match = '1'
       else xu0_dati when xu0_addr_match = '1'
       else xus0_dati when xus0_addr_match = '1'
+      else mscp0_dati when mscp0_addr_match = '1'
       else dr11c0_dati when dr11c0_addr_match = '1'
       else mncad0_dati when mncad0_addr_match = '1'
       else mnckw0_dati when mnckw0_addr_match = '1'
@@ -2831,6 +2960,7 @@ begin
       or rh0_addr_match = '1'
       or xu0_addr_match = '1'
       or xus0_addr_match = '1'
+      or mscp0_addr_match = '1'
       or dr11c0_addr_match = '1'
       or mncad0_addr_match = '1'
       or mnckw0_addr_match = '1'
@@ -3065,6 +3195,9 @@ begin
                   elsif xus0_br = '1' then
                      br5_state <= br5_xus0;
                      cpu_br5 <= xus0_br;
+                  elsif mscp0_br = '1' then
+                     br5_state <= br5_mscp0;
+                     cpu_br5 <= mscp0_br;
                   elsif rl0_br = '1' then
                      br5_state <= br5_rl0;
                      cpu_br5 <= rl0_br;
@@ -3099,6 +3232,14 @@ begin
                   xus0_bg <= cpu_bg5;
                   cpu_int_vector5 <= xus0_ivec;
                   if xus0_br = '0' and xus0_bg = '0' then
+                     br5_state <= br5_idle;
+                  end if;
+
+               when br5_mscp0 =>
+                  cpu_br5 <= mscp0_br;
+                  mscp0_bg <= cpu_bg5;
+                  cpu_int_vector5 <= mscp0_ivec;
+                  if mscp0_br = '0' and mscp0_bg = '0' then
                      br5_state <= br5_idle;
                   end if;
 

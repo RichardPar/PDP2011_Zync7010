@@ -1,604 +1,420 @@
-/* panel.css - the DEC peripheral look.
+/* panel.css - PDP-11 peripheral status, compact widget dashboard.
  *
- * The palette is measured, not guessed: sampled from a photograph of a real
- * PDP-11/70 installation (mentallandscape.com/Computer_PDP11.htm), white-
- * balanced off the paper label on the CPU door to take out the warm cast of
- * the film. What comes back is nothing like the bright purple-and-cream a
- * screen reaches for:
- *
- *   cabinet panels   #b6ad8d   warm putty / khaki, low saturation
- *   panel highlight  #dbd8c2   near-white putty on a lit edge
- *   dark cabinet     #3d291c   deep warm BROWN, not black, not charcoal
- *   accent stripes   ~#a8574e  dusty brick red - and they are narrow trim,
- *                              not large fields of colour
- *
- * So: putty panels, dark brown headers and recesses, red only as a thin
- * band. Saturated colour on this machine appears in exactly one place - the
- * indicator lenses - which is what makes them read as lamps.
- *
- * Lamps are not CSS transitions: each carries an intensity 0..1 driven from
- * JS every animation frame (--i), fast to rise and slow to decay, so they
- * behave like filament lamps.
+ * Every lamp is driven by panel.js through one custom property, --i (0..1),
+ * updated per animation frame with a fast rise and slow decay. All glow here
+ * is a function of --i; nothing is toggled with classes, so lamps keep their
+ * filament-like flicker.
  */
 
 :root {
-  --putty:      #b6ad8d;   /* the cabinet panel                          */
-  --putty-hi:   #cdc6ab;
-  --putty-lo:   #9c9377;
-  --putty-edge: #7d7458;
+  --bg:        #06080c;
+  --panel:     rgba(20, 25, 34, .66);
+  --panel-2:   rgba(8, 11, 16, .55);
+  --line:      rgba(255, 255, 255, .07);
+  --line-2:    rgba(255, 255, 255, .12);
+  --text:      #e7eaf0;
+  --dim:       #8b94a5;
+  --faint:     #566073;
 
-  --brown:      #3d291c;   /* dark cabinet front / header bars           */
-  --brown-hi:   #4e3726;
-  --brown-lo:   #2a1c12;
-  --recess:     #17100a;   /* a hole in the panel: lamp fields, windows  */
+  --lamp-green: #39e27d;
+  --lamp-amber: #ffb224;
+  --lamp-red:   #ff4d57;
+  --lamp-white: #e9f0ff;
 
-  --dec-red:    #a8574e;   /* the accent stripes on the cabinet          */
-  --dec-red-hi: #be827c;
+  /* one accent per controller; DU matches the NeoPixel's MSCP green */
+  --c-rl:  #ffb224;
+  --c-rh:  #e056fd;
+  --c-du:  #39e27d;
+  --c-tu:  #2fd6f0;
+  --c-net: #6aa8ff;
 
-  --room:       #3b3835;   /* the room the cabinets stand in - dark grey, */
-  --room-lo:    #2d2b28;   /* warmed slightly so it sits with the putty   */
-
-  --ink:        #2a1d12;   /* lettering on putty                         */
-  --ink-dim:    #6b5b46;
-  /* Lettering on the dark surfaces (console bezel, header bands, recesses).
-   * These are measured, not picked by eye: the panel's labels are 7-10px
-   * uppercase with wide tracking, so 4.5:1 is a floor, not a target. --text
-   * is >=8.8:1 on every dark surface here, --text-dim >=6.0:1. The previous
-   * values put the octal bit scale at 2.8:1, which was simply unreadable. */
-  --text:       #d9cfbe;   /* primary lettering on a dark surface        */
-  --text-dim:   #c3b6a0;   /* secondary lettering on a dark surface      */
-
-  /* Indicator lenses - the only saturated colour on the machine. DEC's set
-   * is red / amber / green / white; there is deliberately no blue. */
-  --lamp-red:   #ff4a30;
-  --lamp-amber: #ffab2e;
-  --lamp-green: #5aee86;
-  --lamp-white: #ffeecd;
-
-  --mono: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
-  --sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --r: 16px;
 }
 
 * { box-sizing: border-box; }
-
-/*
- * A lit machine room, not a dark backdrop: the wall in the reference photo
- * is #e4dfcc, the floor a little deeper. Cabinets are darker than the room
- * they stand in, so the panels now read as objects rather than as glowing
- * rectangles - and the lamps still carry, because their housings are dark
- * recesses regardless of what is behind the cabinet.
- */
-/* The room is painted on BOTH html and body, with a flat background-color
- * under the gradient. Body alone is not enough: when the document is shorter
- * than the window the canvas below it stayed the browser default white, and
- * a gradient with no colour under it leaves nothing to fall back on. Both
- * failure modes were real - a white band under the content, and before that
- * a black one. */
-html {
-  height: 100%;
-  background-color: var(--room);
-  background-image:
-    linear-gradient(180deg, var(--room) 0%, var(--room) 55%, var(--room-lo) 100%);
-  background-repeat: no-repeat;
+html { background: var(--bg); }
+body {
+  margin: 0; min-height: 100vh;
+  font: 13px/1.35 var(--sans); color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  background:
+    radial-gradient(900px 500px at 8% -10%,  rgba(106,168,255,.13), transparent 60%),
+    radial-gradient(800px 500px at 100% 0%,  rgba(224,86,253,.10), transparent 60%),
+    radial-gradient(900px 700px at 50% 120%, rgba(57,226,125,.07), transparent 60%),
+    var(--bg);
   background-attachment: fixed;
 }
-body {
-  min-height: 100%;
-  margin: 0;
-  background: transparent;
-  color: var(--ink);
-  font-family: var(--sans);
+body::before {                       /* faint engineering grid */
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: -1;
+  background-image:
+    linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+  background-size: 28px 28px;
+  mask-image: radial-gradient(ellipse at 50% 30%, #000 30%, transparent 80%);
 }
-.room { max-width: 1160px; margin: 0 auto; padding: 12px 12px 26px; }
-
-/* ---------------------------------------------------------------- console */
-/* the CPU cabinet front: dark brown, with the red trim band across the top */
-.console {
-  display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
-  background: linear-gradient(180deg, var(--brown-hi) 0%, var(--brown) 45%, var(--brown-lo) 100%);
-  border: 1px solid #17100a;
-  border-top: 6px solid var(--dec-red);
-  border-radius: 2px;
-  padding: 9px 12px;
-  box-shadow: 0 3px 12px rgba(60,45,30,.35);
-}
-.console-left { min-width: 168px; }
-.brand { display: flex; flex-direction: column; gap: 2px; }
-.digital {
-  font-weight: 700; letter-spacing: .1em; font-size: 15px; color: #f2ece0;
-  text-shadow: 0 1px 2px rgba(0,0,0,.6);
-}
-.model { font-size: 10px; letter-spacing: .2em; color: var(--text); }
-.sub { margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--text-dim); }
-
-.addrblock {
-  flex: 1 1 380px; min-width: 300px;
-  background: linear-gradient(180deg, #1d140d, var(--recess));
-  border: 1px solid #0d0906; border-radius: 2px;
-  padding: 5px 10px 4px;
-  box-shadow: inset 0 2px 7px rgba(0,0,0,.8);
-}
-.addr-label {
-  font-size: 8px; letter-spacing: .18em; color: var(--text-dim);
-  margin-bottom: 4px; text-align: center;
-}
-.addr-lamps { display: flex; gap: 3px; justify-content: center; }
-.addr-scale {
-  display: flex; gap: 3px; justify-content: center;
-  margin-top: 2px; font-family: var(--mono); font-size: 7px; color: var(--text-dim);
-}
-.addr-scale span { width: 12px; text-align: center; }
-.bit {
-  width: 12px; height: 16px; border-radius: 4px;
-  background: linear-gradient(180deg, #16100b, #0c0805);
-  border: 1px solid #000; position: relative;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.08);
-}
-.bit::after {                       /* red, like every DEC register lamp */
-  content: ''; position: absolute; inset: 1px; border-radius: 3px;
-  background:
-    linear-gradient(180deg, rgba(255,255,255,.34), rgba(255,255,255,0) 55%),
-    var(--lamp-red);
-  opacity: calc(var(--i, 0) * .95);
-  box-shadow: 0 0 calc(var(--i, 0) * 8px) var(--lamp-red);
-}
-.bit.sep { margin-right: 6px; }
-
-.console-right {
-  display: flex; gap: 10px; align-items: center; margin-left: auto;
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty-lo));
-  border: 1px solid var(--putty-edge); border-radius: 2px;
-  padding: 6px 8px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 2px 5px rgba(0,0,0,.5);
-}
-.statlamps { display: grid; grid-template-columns: repeat(2, auto); gap: 4px; }
-.readout.small { font-family: var(--mono); font-size: 10px; color: var(--ink); }
-.readout.small div { display: flex; gap: 8px; justify-content: space-between; }
-.readout.small label { color: var(--ink-dim); letter-spacing: .08em; font-size: 8px; }
-
-/* the guarded RESET key: press to arm, press again to fire */
-.resetsw {
-  flex: 0 0 auto; width: 66px;
-  display: flex; flex-direction: column; align-items: center; gap: 0;
-  padding: 6px 3px 5px;
-  background: linear-gradient(180deg, #a8574e, #7a3a33);
-  color: #ffeee7; border: 1px solid #3a1a15; border-radius: 2px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.28), 0 2px 4px rgba(0,0,0,.55);
-  cursor: pointer; font-family: var(--sans);
-}
-.resetsw .cap { font-size: 10px; font-weight: 700; letter-spacing: .14em; }
-.resetsw .sub { font-size: 6px; letter-spacing: .16em; opacity: .8; margin: 0; color: inherit; }
-.resetsw:hover { background: linear-gradient(180deg, #be6a60, #8d463d); }
-.resetsw.armed {
-  background: linear-gradient(180deg, #ff5a3c, #c02a17);
-  color: #2a0703; border-color: #ffb9a6;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 0 12px rgba(255,74,48,.7);
-  animation: armblink .5s steps(2, end) infinite;
-}
-@keyframes armblink { 50% { box-shadow: inset 0 1px 0 rgba(255,255,255,.5),
-                                        0 0 3px rgba(255,74,48,.3); } }
-.resetsw:disabled { opacity: .45; cursor: not-allowed; animation: none; }
+button, select { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
 
 /* ------------------------------------------------------------------ lamps */
-/*
- * Legend switches: moulded plastic lenses seated in the panel, not flat
- * rectangles. The generous corner radius plus the highlight across the top
- * of the lens is what reads as period hardware - a real backlit legend cap
- * is a curved lump of plastic, and catches light along its upper face
- * whether it is lit or not.
- */
 .lamp {
-  position: relative;
-  min-width: 66px; height: 22px;
-  display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(180deg, #33241a 0%, #221710 45%, #16100a 100%);
-  border: 1px solid #0b0704; border-radius: 7px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.10),
-              inset 0 -2px 3px rgba(0,0,0,.5),
-              0 1px 2px rgba(0,0,0,.5);
-  overflow: hidden;
-  --c: var(--lamp-white);
+  --c: var(--lamp-green);
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 22px; padding: 0 9px 0 8px; border-radius: 999px;
+  font: 600 10px/1 var(--sans); letter-spacing: .09em; white-space: nowrap;
+  color: rgb(231 234 240 / calc(.42 + var(--i, 0) * .58));
+  background: rgb(255 255 255 / .035);
+  border: 1px solid rgb(255 255 255 / .07);
+  box-shadow: 0 0 calc(var(--i, 0) * 14px) -4px var(--c);
+  user-select: none;
 }
-.lamp.sm { min-width: 54px; height: 18px; border-radius: 6px; }
+.lamp::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: radial-gradient(circle at 35% 35%, #fff8, transparent 60%), var(--c);
+  opacity: calc(.14 + var(--i, 0) * .86);
+  box-shadow: 0 0 calc(var(--i, 0) * 10px) calc(var(--i, 0) * 1px) var(--c);
+}
 .lamp[data-color="green"] { --c: var(--lamp-green); }
 .lamp[data-color="red"]   { --c: var(--lamp-red); }
 .lamp[data-color="amber"] { --c: var(--lamp-amber); }
 .lamp[data-color="white"] { --c: var(--lamp-white); }
-.lamp > i {
-  position: absolute; inset: 0;
-  /* the lens is brighter along its upper curve when the filament is on */
-  background:
-    linear-gradient(180deg, rgba(255,255,255,.30) 0%, rgba(255,255,255,.05) 48%,
-                            rgba(0,0,0,.10) 100%),
-    var(--c);
-  opacity: calc(var(--i, 0) * .92);
-}
-/* the permanent sheen on the moulding, lit or not */
-.lamp::before {
-  content: ''; position: absolute; left: 2px; right: 2px; top: 1px; height: 45%;
-  border-radius: 6px 6px 50% 50% / 5px 5px 100% 100%;
-  background: linear-gradient(180deg, rgba(255,255,255,.16), rgba(255,255,255,0));
-  pointer-events: none; z-index: 2;
-}
-.lamp .txt {
-  position: relative; z-index: 1;
-  font-size: 8px; letter-spacing: .1em; font-weight: 700;
-  white-space: nowrap; padding: 0 5px;
-}
-.lamp .txt.off { color: #bcae96; opacity: calc(1 - var(--i, 0)); }
-.lamp .txt.on  { color: #1a1206; position: absolute; inset: 0;
-                 display: flex; align-items: center; justify-content: center;
-                 opacity: var(--i, 0); }
-.lamp::after {
-  content: ''; position: absolute; inset: -30%; pointer-events: none;
-  background: radial-gradient(closest-side, var(--c), transparent 72%);
-  opacity: calc(var(--i, 0) * .42);
-}
+.lamp.mini { height: 18px; padding: 0 7px 0 6px; gap: 5px; font-size: 9px; }
+.lamp.mini::before { width: 6px; height: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
 
-/* ------------------------------------------------- racks: the putty panels */
+/* ----------------------------------------------------------------- topbar */
+.topbar {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; gap: 22px; flex-wrap: wrap;
+  padding: 12px 22px;
+  background: rgba(8, 10, 15, .72);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 14px; }
+.logo {
+  font: 700 15px/1 var(--sans); letter-spacing: .02em; color: #fff;
+  padding: 7px 9px 8px; border-radius: 8px;
+  background: linear-gradient(135deg, #2a3446, #121722);
+  border: 1px solid var(--line-2);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.08);
+}
+.logo i { font-style: normal; color: var(--faint); margin: 0 1px; }
+.brand-text { display: flex; flex-direction: column; gap: 2px; }
+.brand-text b {
+  font-size: 15px; letter-spacing: .04em;
+  background: linear-gradient(90deg, #fff, #9fb6d9);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+#hostline { font: 11px var(--mono); color: var(--faint); }
+
+.addrblock { display: flex; flex-direction: column; align-items: center; gap: 4px; margin: 0 auto; }
+.addr-lamps { display: flex; gap: 4px; }
+.bit {
+  width: 11px; height: 11px; border-radius: 50%;
+  background: #1a0f12; border: 1px solid #2a171b; position: relative;
+}
+.bit::after {
+  content: ""; position: absolute; inset: -1px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #ffd0d0, var(--lamp-red) 55%);
+  opacity: calc(var(--i, 0) * .95);
+  box-shadow: 0 0 calc(var(--i, 0) * 9px) var(--lamp-red);
+}
+.bit.sep { margin-right: 6px; }
+.addr-scale { display: flex; gap: 4px; font: 8px var(--mono); color: var(--faint); }
+.addr-scale span { width: 11px; text-align: center; }
+.addr-scale span[style] { margin-right: 6px !important; }
+
+.status { display: flex; align-items: center; gap: 18px; }
+.readout { display: grid; grid-template-columns: auto auto; gap: 1px 10px; font: 11px var(--mono); }
+.readout div { display: contents; }
+.readout label { color: var(--faint); font: 600 9px/1.6 var(--sans); letter-spacing: .12em; }
+.readout b { font-weight: 500; text-align: right; }
+
+.resetsw {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  height: 40px; min-width: 78px; padding: 0 12px; border-radius: 12px; cursor: pointer;
+  background: linear-gradient(180deg, rgba(255,77,87,.18), rgba(255,77,87,.06));
+  border: 1px solid rgba(255,77,87,.35); color: #ffb3b8;
+  transition: background .15s, transform .08s;
+}
+.resetsw:hover  { background: linear-gradient(180deg, rgba(255,77,87,.3), rgba(255,77,87,.1)); }
+.resetsw:active { transform: scale(.96); }
+.resetsw .cap { font: 700 11px/1 var(--sans); letter-spacing: .14em; }
+.resetsw .sub { font: 600 8px/1.4 var(--sans); letter-spacing: .14em; opacity: .7; }
+.resetsw.armed {
+  background: var(--lamp-red); color: #fff; border-color: #ff8a90;
+  animation: arm .6s ease-in-out infinite alternate;
+}
+@keyframes arm { to { box-shadow: 0 0 22px 2px rgba(255,77,87,.75); } }
+.resetsw:disabled { opacity: .4; cursor: not-allowed; animation: none; }
+
+/* ------------------------------------------------------------------- grid */
+.grid {
+  display: grid; gap: 16px; padding: 18px 22px 8px;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  align-items: start; max-width: 1600px; margin: 0 auto;
+}
+.grid > *, .drives > * { min-width: 0; }
+
 .rack {
-  margin-top: 10px;
-  background: linear-gradient(180deg, var(--putty-hi) 0%, var(--putty) 20%, var(--putty-lo) 100%);
-  border: 1px solid var(--putty-edge); border-radius: 2px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 3px 10px rgba(60,45,30,.3);
-  overflow: hidden;
+  --accent: var(--c-net);
+  position: relative; border-radius: var(--r); overflow: hidden;
+  background: linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.012)), var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 20px 40px -24px rgba(0,0,0,.8), inset 0 1px 0 rgba(255,255,255,.05);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  transition: border-color .3s, filter .3s;
 }
-/* no hardware behind it: an unlit, dusty panel - never translucent, which
- * over the dark room just turned the putty to mud */
-.rack.absent { filter: grayscale(.55) brightness(.7) contrast(.92); }
-/* the header is the dark cabinet band, with the red trim line under it */
+.rack::before {                       /* accent hairline + bloom along the top */
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  opacity: .85;
+}
+.rack::after {
+  content: ""; position: absolute; left: 10%; right: 10%; top: -60px; height: 90px;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 22%, transparent), transparent);
+  pointer-events: none;
+}
+.rack:hover { border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+.rack.absent { filter: grayscale(.85) brightness(.65); }
+
 .rack-head {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 5px 10px;
-  background: linear-gradient(180deg, var(--brown-hi), var(--brown-lo));
-  border-bottom: 2px solid var(--dec-red);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  padding: 14px 16px 10px;
 }
-.rack-head h2 { margin: 0; font-size: 11px; letter-spacing: .16em; font-weight: 700; color: #f2ece0; }
-.rack-head h2 span { color: var(--text-dim); font-weight: 400; letter-spacing: .1em; }
-.ctl-lamps { margin-left: auto; display: flex; gap: 6px; align-items: center; }
-.rack-stat { font-family: var(--mono); font-size: 9px; color: var(--text-dim); }
+.rack-head h2 {
+  margin: 0; display: flex; align-items: baseline; gap: 9px;
+  font: 700 15px/1 var(--sans); letter-spacing: .06em;
+}
+.rack-head h2 span {
+  font: 500 11px var(--sans); letter-spacing: .04em; color: var(--dim); text-transform: uppercase;
+  white-space: nowrap;
+}
+.ctl-lamps { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; }
+.rack-stat { flex-basis: 100%; font: 11px var(--mono); color: var(--faint); }
 
 .addrive {
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty-lo));
-  color: var(--ink); border: 1px solid var(--putty-edge); border-radius: 2px;
-  font-family: var(--mono); font-size: 8px; letter-spacing: .1em;
-  padding: 3px 7px; cursor: pointer;
+  height: 22px; padding: 0 10px; border-radius: 999px; cursor: pointer;
+  font: 600 10px/1 var(--sans); letter-spacing: .06em; white-space: nowrap;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  color: color-mix(in srgb, var(--accent) 70%, #fff);
 }
-.addrive:hover { background: linear-gradient(180deg, #dbd8c2, var(--putty)); }
+.addrive:hover { background: color-mix(in srgb, var(--accent) 26%, transparent); }
 
-.drives { padding: 10px; display: grid; gap: 10px; grid-template-columns: repeat(2, 1fr); }
-@media (max-width: 860px) { .drives { grid-template-columns: 1fr; } }
-#rack-rh .drives { grid-template-columns: 1fr; }
+.drives {
+  display: grid; gap: 10px; padding: 0 12px 12px;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+}
 
-/* ----------------------------------------------------------------- drives */
+/* ------------------------------------------------------------ drive widget */
 .drive {
-  border: 1px solid var(--putty-edge); border-radius: 2px; overflow: hidden;
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty));
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.45);
+  position: relative; padding: 11px 12px 10px; border-radius: 12px;
+  background: var(--panel-2); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 8px;
+  transition: border-color .2s, background .2s;
 }
-.drive.empty { filter: saturate(.75) brightness(.96); }
+.drive:hover, .drive:focus-within { border-color: var(--line-2); background: rgba(10,14,20,.75); }
 
-.drive-face {
-  display: flex; gap: 10px; align-items: center;
-  padding: 8px 10px;
-  background: linear-gradient(180deg, var(--putty) 0%, var(--putty-lo) 100%);
-  border-bottom: 1px solid var(--putty-edge);
+.dhead { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.dtitle { flex: 1; min-width: 0; }
+.ident { display: flex; align-items: baseline; gap: 8px; }
+.ident .tag { font: 700 14px/1 var(--mono); letter-spacing: .04em; }
+.ident .model {
+  font: 700 9px/1 var(--sans); letter-spacing: .12em; padding: 3px 6px; border-radius: 5px;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent);
 }
+.ident .unit { margin-left: auto; font: 10px var(--sans); color: var(--faint); }
+.ident .unit b { font: 500 11px var(--mono); color: var(--dim); }
+.pathline { display: flex; gap: 8px; margin-top: 5px; font: 11px var(--mono); color: var(--dim); min-width: 0; }
+.pathline .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pathline .size { margin-left: auto; white-space: nowrap; color: var(--faint); }
+.dlamps { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
 
-/* the smoked window over the pack - a dark hole in the putty front */
-.window {
-  position: relative; flex: 0 0 auto;
-  width: 88px; height: 88px; border-radius: 50%;
-  background: radial-gradient(circle at 34% 26%, #3a2e22, #120c07 72%);
-  border: 3px solid var(--putty-edge);
-  box-shadow: inset 0 0 12px rgba(0,0,0,.9), 0 1px 3px rgba(0,0,0,.5);
-  overflow: hidden;
+/* the disc: platter spins while a pack is loaded, rim glows on each transfer */
+.disc {
+  --i: 0;
+  position: relative; flex: none; width: 46px; height: 46px; border-radius: 50%;
+  background: #0b0e14;
+  border: 1px solid color-mix(in srgb, var(--accent) calc(18% + var(--i) * 70%), #222a36);
+  box-shadow: 0 0 calc(var(--i) * 18px) calc(var(--i) * 1px) color-mix(in srgb, var(--accent) 80%, transparent),
+              inset 0 0 10px rgba(0,0,0,.9);
 }
 .platter {
-  position: absolute; inset: 5px; border-radius: 50%;
+  position: absolute; inset: 3px; border-radius: 50%;
   background:
-    repeating-conic-gradient(from 0deg, rgba(255,255,255,.05) 0deg 2deg, transparent 2deg 8deg),
-    repeating-radial-gradient(closest-side, transparent 0 3px, rgba(0,0,0,.17) 3px 4px),
-    radial-gradient(closest-side, #2b241c 0%, #6a6152 24%, #8b8271 52%, #463e30 88%, #261f18 100%);
-  animation: spin 1.15s linear infinite;
+    repeating-radial-gradient(circle, rgba(255,255,255,.05) 0 1px, transparent 1px 3px),
+    conic-gradient(from 0deg, #3a4354, #8a95a8 8%, #3a4354 18%, #232a36 50%, #5a6578 62%, #232a36 80%, #3a4354);
+  animation: spin 1.1s linear infinite;
 }
-.drive.empty .platter, .drive.stopped .platter { animation-play-state: paused; opacity: .18; }
 .hub {
-  position: absolute; left: 50%; top: 50%; width: 24%; aspect-ratio: 1;
-  transform: translate(-50%, -50%); border-radius: 50%;
-  background: radial-gradient(circle at 38% 32%, #c3bba6, #554d3d 62%, #261f18);
-  box-shadow: 0 0 0 2px #17100a;
-}
-.sectormark {
-  position: absolute; left: 50%; top: 4%; width: 2px; height: 15%;
-  background: rgba(255,255,255,.5); transform: translateX(-50%);
-}
-.glass {
-  position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
-  background: linear-gradient(146deg, rgba(255,255,255,.15) 0%,
-              rgba(255,255,255,.03) 34%, transparent 52%);
+  position: absolute; inset: 16px; border-radius: 50%;
+  background: radial-gradient(circle at 40% 35%, #c9d2e0, #5a6578 70%);
+  box-shadow: 0 0 0 2px #0b0e14;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-.nopack {
-  position: absolute; inset: 0; display: none;
-  align-items: center; justify-content: center; text-align: center;
-  font-size: 8px; letter-spacing: .18em; line-height: 1.6; color: var(--text-dim);
-  background: rgba(12,8,5,.75);
-}
-.drive.empty .nopack { display: flex; }
+.drive.empty .platter { animation-play-state: paused; opacity: .2; }
+.drive.empty .hub { opacity: .35; }
 
-/* head positioner rail - a dark slot, carriage on the last cylinder served */
-.positioner {
-  flex: 1 1 auto; min-width: 80px; align-self: center;
-  display: flex; flex-direction: column; gap: 3px;
-}
+/* head positioner: a thin rail with a glowing carriage at --pos */
+.positioner { display: flex; align-items: center; gap: 8px; }
 .rail {
-  position: relative; height: 20px; border-radius: 2px;
-  background: linear-gradient(180deg, #120c07, #1f150d);
-  border: 1px solid var(--putty-edge);
-  box-shadow: inset 0 1px 3px rgba(0,0,0,.85);
-}
-.ticks {
-  position: absolute; inset: 0;
-  background: repeating-linear-gradient(90deg, rgba(255,255,255,.13) 0 1px, transparent 1px 10%);
+  position: relative; flex: 1; height: 4px; border-radius: 4px;
+  background: linear-gradient(90deg, rgba(255,255,255,.06), rgba(255,255,255,.1));
 }
 .carriage {
-  position: absolute; top: 2px; bottom: 2px; width: 11px;
-  left: calc(3px + var(--pos, 0) * (100% - 17px));
-  transition: left .2s cubic-bezier(.3,.9,.3,1);
-  background: linear-gradient(180deg, #cdc6ab, #7d7458);
-  border-radius: 1px; box-shadow: 0 1px 3px rgba(0,0,0,.8);
+  position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%;
+  left: calc(var(--pos, 0) * (100% - 12px));
+  transform: translateY(-50%);
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+  transition: left .18s cubic-bezier(.3, .7, .2, 1);
 }
-.carriage .head {
-  position: absolute; left: 50%; top: -2px; width: 3px; height: 3px;
-  transform: translateX(-50%); border-radius: 50%;
-  background: var(--lamp-white); box-shadow: 0 0 5px rgba(255,242,216,.7);
-}
-.drive.empty .carriage { opacity: .25; }
-.railscale {
-  display: flex; justify-content: space-between;
-  font-family: var(--mono); font-size: 7px; letter-spacing: .08em; color: var(--ink-dim);
-}
+.drive.empty .carriage { opacity: .2; box-shadow: none; }
+.railscale { display: flex; gap: 4px; font: 9px var(--mono); color: var(--faint); white-space: nowrap; }
+.railscale span:first-child::after { content: "–"; margin-left: 4px; }
 
-/* the switch cluster sits straight on the putty front */
-.drive-ctl {
-  flex: 0 0 auto; width: 150px;
-  display: flex; flex-direction: column; gap: 5px;
+.counters { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.tape .counters { grid-template-columns: 1fr 1fr 2fr; }
+.counters span {
+  display: flex; flex-direction: column; gap: 2px; padding: 5px 7px; border-radius: 8px;
+  background: rgba(255,255,255,.025); border: 1px solid rgba(255,255,255,.04); min-width: 0;
 }
-.selwin {
-  display: flex; align-items: center; gap: 6px;
-  background: var(--recess); border: 1px solid var(--putty-edge); border-radius: 4px;
-  padding: 2px 6px;
-}
-.selwin label { font-size: 7px; letter-spacing: .16em; color: var(--text-dim); }
-.selwin b {
-  margin-left: auto; font-family: var(--mono); font-size: 15px; line-height: 1.1;
-  color: var(--lamp-white); text-shadow: 0 0 7px rgba(255,242,216,.5);
-}
-.btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.btns .lamp { min-width: 0; }
-
-/* the engraved label strip below the drive front */
-.drive-info {
-  padding: 6px 10px 8px; font-size: 10px;
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty));
-}
-.ident { display: flex; align-items: baseline; gap: 7px; }
-.ident .tag { font-family: var(--mono); font-size: 12px; letter-spacing: .08em; color: var(--ink); }
-.ident .model { font-size: 8px; letter-spacing: .16em; color: #8c4139; font-weight: 700; }
-.pathline {
-  margin-top: 1px; display: flex; gap: 8px; font-family: var(--mono);
-  font-size: 9px; line-height: 1.55; color: var(--ink-dim);
-}
-.pathline .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pathline .size { margin-left: auto; white-space: nowrap; }
-.counters {
-  margin-top: 4px; display: flex; gap: 11px; flex-wrap: wrap;
-  font-family: var(--mono); font-size: 10px;
-}
-.counters label { font-size: 7px; letter-spacing: .12em; color: var(--ink-dim); margin-right: 4px; }
-.counters b { color: var(--ink); font-weight: 500; }
-
-.swap {
-  margin-top: 6px; display: flex; gap: 4px; align-items: center;
-  padding-top: 5px; border-top: 1px dashed var(--putty-edge);
-}
-.swap-label { font-size: 7px; letter-spacing: .16em; color: var(--ink-dim); flex: 0 0 auto; }
-.swap select {
-  flex: 1 1 auto; min-width: 0;
-  background: #ddd8c4; color: var(--ink); border: 1px solid var(--putty-edge);
-  border-radius: 2px; padding: 2px 4px; font-family: var(--mono); font-size: 9px;
-}
-.swap .fssel { flex: 0 0 auto; width: 62px; }
-.swap button {
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty-lo));
-  color: var(--ink); border: 1px solid var(--putty-edge); border-radius: 2px;
-  font-size: 8px; letter-spacing: .1em; font-weight: 700;
-  padding: 3px 7px; cursor: pointer;
-}
-.swap button:hover { background: linear-gradient(180deg, #dbd8c2, var(--putty)); }
-.swap button:active { background: var(--dec-red); color: #fff; }
-.swap button:disabled { opacity: .4; cursor: not-allowed; }
-
-/* ------------------------------------------------------------------- TU58 */
-.cart {
-  position: relative; flex: 1 1 auto; max-width: 190px;
-  height: 88px; border-radius: 3px;
-  background: linear-gradient(160deg, #3a2e22, #221912 60%, #150e09);
-  border: 1px solid var(--putty-edge);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 1px 3px rgba(0,0,0,.5);
-  overflow: hidden;
-}
-.cart .reel {
-  position: absolute; top: 18px; width: 40px; height: 40px; border-radius: 50%;
-  background:
-    repeating-conic-gradient(from 0deg, rgba(0,0,0,.35) 0deg 6deg, transparent 6deg 12deg),
-    radial-gradient(closest-side, #17100a 0 26%, #4a4038 27%, #6b5c4d 62%, #3a332c 100%);
-  box-shadow: inset 0 0 5px rgba(0,0,0,.8);
-}
-.cart .reel.a { left: 14px; }
-.cart .reel.b { right: 14px; }
-.cart .cartlabel {
-  position: absolute; left: 10px; right: 10px; bottom: 8px; height: 20px;
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty-lo));
-  border-radius: 1px; border: 1px solid var(--putty-edge);
-  display: flex; align-items: center; justify-content: center;
-}
-.cart .cartlabel .fslabel {
-  font-family: var(--mono); font-size: 9px; letter-spacing: .14em; color: var(--ink);
-}
-.cart::after {
-  content: ''; position: absolute; left: 20px; right: 20px; top: 36px; height: 3px;
-  background: linear-gradient(180deg, #3a332c, #201c18);
-}
-.notape {
-  position: absolute; inset: 0; display: none; z-index: 2;
-  align-items: center; justify-content: center; text-align: center;
-  font-size: 8px; letter-spacing: .18em; line-height: 1.6; color: var(--text-dim);
-  background: rgba(12,8,5,.8);
-}
-.drive.empty .notape { display: flex; }
-.drive.empty .cart .reel, .drive.empty .cart .cartlabel { opacity: .3; }
-#tu-drives .drive-ctl { margin-left: auto; }
-
-/* ------------------------------------------------------------------ DEUNA */
-/*
- * The counters column is given a FIXED width, not `auto`. With auto it grew
- * as the frame and byte counts gained digits, and since the nameplate is the
- * 1fr column it absorbed the difference - so the plate crept leftwards and
- * resized itself all afternoon as traffic accumulated. A readout that moves
- * while you are reading it is worse than one that wastes a little space, so
- * the column is sized for the largest value it can hold and stays put.
- */
-.deuna {
-  padding: 10px; display: grid; gap: 10px 12px;
-  /* row 1: lamps, meters, nameplate - the instrument.
-     row 2: the readouts, spanning all of it (see .deuna-counters). */
-  grid-template-columns: auto auto minmax(220px, 1fr);
-  align-items: start;
-}
-@media (max-width: 980px) { .deuna { grid-template-columns: 1fr; } }
-.deuna-lamps {
-  display: grid; grid-template-columns: repeat(2, auto); gap: 4px;
-  background: linear-gradient(180deg, #1d140d, var(--recess));
-  border: 1px solid var(--putty-edge); border-radius: 2px; padding: 7px;
-}
-.deuna-meters { display: flex; gap: 9px; }
-.meter { display: flex; flex-direction: column; align-items: center; gap: 3px; }
-.meter label { font-size: 7px; letter-spacing: .16em; color: var(--ink-dim); }
-.bars {
-  display: flex; flex-direction: column-reverse; gap: 2px;
-  background: var(--recess); border: 1px solid var(--putty-edge);
-  border-radius: 2px; padding: 3px;
-}
-.seg { width: 20px; height: 5px; border-radius: 3px; background: #0c0805; position: relative; }
-.seg::after {
-  content: ''; position: absolute; inset: 1px; border-radius: 2px;
-  background: var(--sc, var(--lamp-green));
-  opacity: calc(var(--i, 0) * .95);
-  box-shadow: 0 0 calc(var(--i, 0) * 6px) var(--sc, var(--lamp-green));
-}
-
-/* the engraved nameplate */
-.deuna-plate {
-  background: linear-gradient(180deg, var(--putty-hi), var(--putty-lo));
-  border: 1px solid var(--putty-edge); border-radius: 2px; padding: 6px 9px;
-  min-width: 240px;
-}
-.plate-row { display: flex; gap: 10px; align-items: baseline; padding: 1px 0; }
-.plate-row + .plate-row { border-top: 1px dashed rgba(0,0,0,.18); }
-.plate-row label { font-size: 7px; letter-spacing: .15em; color: var(--ink-dim); }
-.plate-row b { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--ink); }
-
-/* The joined-groups row can carry three MAC addresses, which is far wider
- * than the plate. Let it wrap under its label and set it smaller, rather
- * than stretching the plate or clipping the one value that says whether the
- * guest ever programmed its multicast list. */
-.plate-row.wrap { display: block; }
-.plate-row.wrap b {
-  display: block; margin-left: 0; margin-top: 2px;
-  font-size: 9px; line-height: 1.45; white-space: normal; word-spacing: .25em;
-}
-/* The readouts: three equal-width blocks across the foot of the panel, top
- * aligned and sharing one heading style, so they read as one instrument
- * rather than as a column that kept growing. */
-.deuna-counters {
-  grid-column: 1 / -1;
-  display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 18px;
-  font-family: var(--mono); font-size: 10px; color: var(--ink);
-}
-@media (max-width: 980px) { .deuna-counters { grid-template-columns: 1fr; gap: 0; } }
-
-/* Shared by both tables here: fixed layout so a counter rolling over from
- * 999 to 1000 cannot shift the columns around it. */
-.deuna-counters table { border-collapse: collapse; table-layout: fixed; width: 100%; }
-.deuna-counters th {
-  font-size: 7px; letter-spacing: .12em; color: var(--ink-dim);
-  font-weight: 400; text-align: right; padding: 0 0 3px 10px;
-}
-.deuna-counters td {
-  text-align: right; padding: 1px 0 1px 10px;
+.counters label { font: 600 8px/1 var(--sans); letter-spacing: .12em; color: var(--faint); }
+.counters b {
+  font: 500 12px/1.2 var(--mono); color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.deuna-counters td:first-child, .deuna-counters th:first-child {
-  text-align: left; padding-left: 0; color: var(--ink-dim); letter-spacing: .1em;
+.counters .er { color: color-mix(in srgb, var(--lamp-red) 70%, var(--text)); }
+
+/* mount controls fold away until the widget is hovered (pointer devices only) */
+.swap { display: flex; gap: 5px; }
+.swap select {
+  flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 8px;
+  background: #0c1017; border: 1px solid var(--line-2); font-size: 11px;
+}
+.swap .fssel { flex: 0 0 64px; }
+.swap button {
+  height: 28px; padding: 0 11px; border-radius: 8px; cursor: pointer;
+  font: 600 11px/1 var(--sans);
+  background: rgba(255,255,255,.05); border: 1px solid var(--line-2);
+  transition: background .12s, border-color .12s;
+}
+.swap button:hover { background: rgba(255,255,255,.1); }
+.swap .btn-load {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: color-mix(in srgb, var(--accent) 60%, #fff);
+}
+.swap .btn-load:hover { background: color-mix(in srgb, var(--accent) 34%, transparent); }
+.swap button:active { transform: translateY(1px); }
+.swap button:disabled { opacity: .4; cursor: not-allowed; }
+@media (hover: hover) {
+  .swap { max-height: 0; opacity: 0; margin-top: -8px; overflow: hidden;
+          transition: max-height .2s, opacity .2s, margin-top .2s; }
+  .drive:hover .swap, .drive:focus-within .swap, .drive.empty .swap {
+    max-height: 40px; opacity: 1; margin-top: 0;
+  }
 }
 
-/* traffic: three columns of magnitudes, each sized for its worst case */
-.traffic td:first-child, .traffic th:first-child { width: 22%; }
-.traffic th:nth-child(2), .traffic td:nth-child(2) { width: 30%; }
-.traffic th:nth-child(3), .traffic td:nth-child(3) { width: 26%; }
-.traffic th:nth-child(4), .traffic td:nth-child(4) { width: 22%; }
-
-/* filter: accepted vs dropped, by address kind. Two equal number columns,
- * so the eye can compare straight down each one. */
-.matrix td:first-child, .matrix th:first-child { width: 40%; }
-.matrix th:nth-child(2), .matrix td:nth-child(2),
-.matrix th:nth-child(3), .matrix td:nth-child(3) { width: 30%; }
-
-/* a titled group of readouts - all three are identical in structure, which
- * is what makes the row read as symmetric */
-.statblock h4 {
-  margin: 0 0 4px; font-weight: 400;
-  font-size: 7px; letter-spacing: .12em; color: var(--ink-dim);
-  border-top: 1px dashed rgba(0,0,0,.2); padding-top: 6px;
+/* ------------------------------------------------------------- TU58 cart */
+.cart {
+  --i: 0;
+  position: relative; flex: none; width: 58px; height: 42px; border-radius: 6px;
+  background: linear-gradient(180deg, #1e2533, #121722);
+  border: 1px solid color-mix(in srgb, var(--accent) calc(18% + var(--i) * 70%), #222a36);
+  box-shadow: 0 0 calc(var(--i) * 16px) color-mix(in srgb, var(--accent) 80%, transparent);
 }
-.statblock h4 span { letter-spacing: .06em; opacity: .8; }
-
-/* independent label/value pairs, two per row. A grid rather than more table
- * columns: these are unrelated readouts that merely share a heading, and
- * each one sizes to its own label instead of a column width chosen for
- * whichever neighbour happens to be widest. */
-.pairs { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
-.pairs > div {
-  display: flex; align-items: baseline; justify-content: space-between;
-  gap: 8px; padding: 1px 0;
-  border-bottom: 1px dotted rgba(0,0,0,.14);
+.cart .reel {
+  position: absolute; top: 6px; width: 18px; height: 18px; border-radius: 50%;
+  background: radial-gradient(circle, #0b0e14 0 3px, #6b5640 4px 7px, #3a2f24 8px);
 }
-.pairs span {
-  font-size: 7px; letter-spacing: .1em; color: var(--ink-dim); white-space: nowrap;
+.cart .reel.a { left: 7px; }
+.cart .reel.b { right: 7px; }
+.cart .fslabel {
+  position: absolute; left: 4px; right: 4px; bottom: 3px; text-align: center;
+  font: 700 8px/1 var(--mono); letter-spacing: .1em; color: var(--accent);
 }
-.pairs b { font-weight: 400; font-family: var(--mono); font-size: 10px; }
+.drive.empty .cart .reel { opacity: .25; }
 
-/* Events get no rack of their own - this is a status board, not a log
- * viewer. The latest one shows briefly in the footer; the full record stays
- * in the daemon's log and on the /ws event stream. */
-/* These sit directly on the room, so they track its lightness - the dark-ink
- * variants used for a light room are unreadable here, and vice versa. */
-#lastmsg {
-  display: block; margin-bottom: 3px;
-  font-family: var(--mono); font-size: 10px; color: #bdb3a0;
-  min-height: 13px; transition: opacity .6s ease-out;
+/* ------------------------------------------------------------------ DEUNA
+ * Full-width strip directly under the top bar. */
+.rack.net { grid-column: 1 / -1; padding: 12px 16px 12px; }
+.net-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; }
+.net-title { display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
+.net-title h2 {
+  margin: 0; display: flex; align-items: baseline; gap: 9px;
+  font: 700 15px/1 var(--sans); letter-spacing: .06em;
 }
-#lastmsg.fade { opacity: 0; }
-#lastmsg.warn { color: #e8b455; }
-#lastmsg.err  { color: #ff7a63; font-weight: 600; }
-#lastmsg.ok   { color: #78dd94; }
+.net-title h2 span {
+  font: 500 11px var(--sans); letter-spacing: .04em; color: var(--dim);
+  text-transform: uppercase; white-space: nowrap;
+}
+.net .meters { margin-left: auto; }
+.meters { display: flex; flex-direction: column; gap: 5px; }
+.meter { display: flex; align-items: center; gap: 8px; }
+.meter label { width: 16px; font: 600 9px var(--sans); letter-spacing: .1em; color: var(--faint); }
+.meter b { width: 52px; text-align: right; font: 500 11px var(--mono); color: var(--dim); }
+.meter b::after { content: " /s"; color: var(--faint); }
+.bars { display: flex; gap: 3px; }
+.seg { width: 14px; height: 8px; border-radius: 3px; background: rgba(255,255,255,.05); position: relative; }
+.seg::after {
+  content: ""; position: absolute; inset: 0; border-radius: 3px;
+  background: var(--sc, var(--lamp-green));
+  opacity: calc(var(--i, 0) * .95);
+  box-shadow: 0 0 calc(var(--i, 0) * 8px) var(--sc, var(--lamp-green));
+}
 
+.net-tiles { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 5px; }
+.net-tiles .t {
+  flex: 1 1 auto; display: flex; flex-direction: column; gap: 3px;
+  padding: 6px 9px; border-radius: 8px;
+  background: var(--panel-2); border: 1px solid var(--line);
+}
+
+.net-tiles .t.grp { flex: 3 1 auto; }
+.net-tiles label { font: 600 8px/1 var(--sans); letter-spacing: .12em; color: var(--faint); white-space: nowrap; }
+.net-tiles b { font: 500 12px/1.25 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.net-tiles b i { font-style: normal; color: var(--faint); margin: 0 6px; }
+.net-tiles .t.grp b { white-space: normal; word-spacing: .4em; color: var(--dim); font-size: 11px; }
+
+/* ----------------------------------------------------------------- footer */
 footer {
-  margin-top: 10px; text-align: center;
-  font-family: var(--mono); font-size: 9px; color: #ada396;
+  display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  max-width: 1600px; margin: 0 auto; padding: 8px 22px 22px;
+  font: 11px var(--mono); color: var(--faint);
 }
-#feed.live { color: #78dd94; }
-#feed.poll { color: #e8b455; }
-#feed.dead { color: #ff7a63; }
+#lastmsg { transition: opacity 1.2s; color: var(--dim); }
+#lastmsg.ok   { color: var(--lamp-green); }
+#lastmsg.warn { color: var(--lamp-amber); }
+#lastmsg.err  { color: var(--lamp-red); }
+#lastmsg.fade { opacity: .35; }
+.feedwrap { margin-left: auto; }
+#feed::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  margin-right: 6px; vertical-align: 0; background: var(--faint);
+}
+#feed.live::before { background: var(--lamp-green); box-shadow: 0 0 8px var(--lamp-green); animation: pulse 2s infinite; }
+#feed.poll::before { background: var(--lamp-amber); }
+#feed.dead { color: var(--lamp-red); }
+#feed.dead::before { background: var(--lamp-red); }
+@keyframes pulse { 50% { opacity: .35; } }
+
+/* ----------------------------------------------------------------- narrow */
+@media (max-width: 720px) {
+  .topbar { padding: 10px 14px; gap: 12px; }
+  .addrblock { order: 3; width: 100%; }
+  .status { margin-left: auto; gap: 10px; }
+  .readout { display: none; }
+  .grid { padding: 12px; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  .drives { grid-template-columns: minmax(0, 1fr); padding: 0 8px 8px; }
+  .counters { gap: 3px; }
+  .counters span { padding: 4px 5px; }
+  .rack-head { padding: 12px 12px 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .platter, #feed.live::before, .resetsw.armed { animation: none; }
+}

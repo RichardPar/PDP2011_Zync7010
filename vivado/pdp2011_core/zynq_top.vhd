@@ -214,6 +214,29 @@ entity zynq_top is
       xu_s_axi_rready  : in  std_logic;
       xu_irq           : out std_logic;
 
+      -- software MSCP controller (mscp.vhd) AXI-Lite slave + irq, active when
+      -- have_mscp (below) is 1. Served by pdp11-hostd (mscp.c).
+      mscp_s_axi_aclk    : in  std_logic;
+      mscp_s_axi_aresetn : in  std_logic;
+      mscp_s_axi_awaddr  : in  std_logic_vector(15 downto 0);
+      mscp_s_axi_awvalid : in  std_logic;
+      mscp_s_axi_awready : out std_logic;
+      mscp_s_axi_wdata   : in  std_logic_vector(31 downto 0);
+      mscp_s_axi_wstrb   : in  std_logic_vector(3 downto 0);
+      mscp_s_axi_wvalid  : in  std_logic;
+      mscp_s_axi_wready  : out std_logic;
+      mscp_s_axi_bresp   : out std_logic_vector(1 downto 0);
+      mscp_s_axi_bvalid  : out std_logic;
+      mscp_s_axi_bready  : in  std_logic;
+      mscp_s_axi_araddr  : in  std_logic_vector(15 downto 0);
+      mscp_s_axi_arvalid : in  std_logic;
+      mscp_s_axi_arready : out std_logic;
+      mscp_s_axi_rdata   : out std_logic_vector(31 downto 0);
+      mscp_s_axi_rresp   : out std_logic_vector(1 downto 0);
+      mscp_s_axi_rvalid  : out std_logic;
+      mscp_s_axi_rready  : in  std_logic;
+      mscp_irq           : out std_logic;
+
       -- AXI4 master to PS DDR3 (through an AXI4->AXI3 protocol converter to
       -- S_AXI_HP0 at the BD level)
       m_axi_awaddr  : out std_logic_vector(31 downto 0);
@@ -281,6 +304,12 @@ architecture implementation of zynq_top is
    -- have_xu_soft := 0 to fall back to the older ESP32-microcode bridge.
    constant have_xu_soft : integer := 1;
 
+   -- MSCP disk controller: UDA50-compatible IP/SA at o"772150", BR5, vector set
+   -- by the guest. Only the port registers are in the PL (mscp.vhd); the
+   -- controller itself - init handshake, rings, MSCP commands, disk images -
+   -- runs in pdp11-hostd on the PS (mscp.c). 0 removes it entirely.
+   constant have_mscp : integer := 1;
+
    signal addr          : std_logic_vector(21 downto 0);
    signal dati          : std_logic_vector(15 downto 0);
    signal dato          : std_logic_vector(15 downto 0);
@@ -297,6 +326,7 @@ architecture implementation of zynq_top is
    signal dbg_dev_wr : std_logic;
    signal dbg_dma_wr : std_logic;
    signal dbg_dma_rh_wr : std_logic;
+   signal dbg_mscp_act : std_logic;
 
    signal cpuclk   : std_logic;
    signal cpureset : std_logic;
@@ -460,6 +490,29 @@ begin
          xu_s_axi_rready  => xu_s_axi_rready,
          xu_irq           => xu_irq,
 
+         -- software MSCP controller - see have_mscp above
+         have_mscp          => have_mscp,
+         mscp_s_axi_aclk    => mscp_s_axi_aclk,
+         mscp_s_axi_aresetn => mscp_s_axi_aresetn,
+         mscp_s_axi_awaddr  => mscp_s_axi_awaddr,
+         mscp_s_axi_awvalid => mscp_s_axi_awvalid,
+         mscp_s_axi_awready => mscp_s_axi_awready,
+         mscp_s_axi_wdata   => mscp_s_axi_wdata,
+         mscp_s_axi_wstrb   => mscp_s_axi_wstrb,
+         mscp_s_axi_wvalid  => mscp_s_axi_wvalid,
+         mscp_s_axi_wready  => mscp_s_axi_wready,
+         mscp_s_axi_bresp   => mscp_s_axi_bresp,
+         mscp_s_axi_bvalid  => mscp_s_axi_bvalid,
+         mscp_s_axi_bready  => mscp_s_axi_bready,
+         mscp_s_axi_araddr  => mscp_s_axi_araddr,
+         mscp_s_axi_arvalid => mscp_s_axi_arvalid,
+         mscp_s_axi_arready => mscp_s_axi_arready,
+         mscp_s_axi_rdata   => mscp_s_axi_rdata,
+         mscp_s_axi_rresp   => mscp_s_axi_rresp,
+         mscp_s_axi_rvalid  => mscp_s_axi_rvalid,
+         mscp_s_axi_rready  => mscp_s_axi_rready,
+         mscp_irq           => mscp_irq,
+
          bootrom => boot_pdp2011,  -- auto-boot: tries rk, rl, rp in that order.
                                 -- Was a known bug up to 2026-08-14: if RL0 wasn't
                                 -- loaded, it just spun re-reading the unloaded
@@ -484,6 +537,7 @@ begin
          dbg_dev_wr => dbg_dev_wr,
          dbg_dma_wr => dbg_dma_wr,
          dbg_dma_rh_wr => dbg_dma_rh_wr,
+         dbg_mscp_act => dbg_mscp_act,
 
          clk      => cpuclk,
          clk50mhz => clk50mhz,
@@ -573,6 +627,7 @@ begin
          dbg_dev_wr    => dbg_dev_wr,
          dbg_dma_wr    => dbg_dma_wr,
          dbg_dma_rh_wr => dbg_dma_rh_wr,
+         dbg_mscp_act => dbg_mscp_act,
 
          neo_dout   => neo_dout,
 

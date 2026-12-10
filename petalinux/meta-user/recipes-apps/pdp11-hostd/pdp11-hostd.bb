@@ -24,6 +24,8 @@ SRC_URI = "file://Makefile \
            file://pdp11-hostd.c \
            file://xu_deuna.c \
            file://xu_deuna.h \
+           file://mscp.c \
+           file://mscp.h \
            file://httpd.c \
            file://httpd.h \
            file://mkwww.sh \

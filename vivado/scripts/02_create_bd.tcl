@@ -87,9 +87,10 @@ connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi
 # (8250/of_serial).
 # In0..In2 = 16550s, In3 = RL disk backend, In4 = RH (RP06) disk backend,
 # In5 = network (xuaxi/pdp11-hostd) backend, In6 = XU port registers
-# (xusoft/pdp11-hostd's software DEUNA)
+# (xusoft/pdp11-hostd's software DEUNA), In7 = MSCP port registers
+# (mscp.vhd/pdp11-hostd's software MSCP controller)
 set uart_irq_concat [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat uart_irq_concat]
-set_property -dict [list CONFIG.NUM_PORTS {7}] [get_bd_cells uart_irq_concat]
+set_property -dict [list CONFIG.NUM_PORTS {8}] [get_bd_cells uart_irq_concat]
 connect_bd_net [get_bd_pins uart_irq_concat/dout] [get_bd_pins processing_system7_0/IRQ_F2P]
 
 # constant drivers for the unused 16550 modem inputs (shared by all three)
@@ -141,8 +142,8 @@ connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi
 
 set axi_interconn_expansion [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect axi_interconn_expansion]
 # M00 = RL disk backend, M01 = RH (RP06) disk backend, M02 = network
-# (xuaxi/pdp11-hostd) backend, M03 = XU port registers (xusoft), M04-M05 =
-# spare for future PS-facing devices
+# (xuaxi/pdp11-hostd) backend, M03 = XU port registers (xusoft), M04 = MSCP
+# port registers (mscp.vhd), M05 = spare for future PS-facing devices
 set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {6}] [get_bd_cells axi_interconn_expansion]
 
 connect_bd_intf_net [get_bd_intf_pins axi_interconn_gp0/M05_AXI] [get_bd_intf_pins axi_interconn_expansion/S00_AXI]
@@ -155,7 +156,7 @@ foreach mi {M00 M01 M02 M03 M04 M05} {
    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins axi_interconn_expansion/${mi}_ACLK]
    connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins axi_interconn_expansion/${mi}_ARESETN]
 }
-# M04-M05's own AXI data pins stay unconnected (no address assigned) until a
+# M05's own AXI data pins stay unconnected (no address assigned) until a
 # future device claims one - the interconnect IP still requires every
 # enabled master port's clock/reset wired regardless, or validate_bd_design
 # errors on "clock pins not connected to a valid clock source" even for a
@@ -247,6 +248,15 @@ connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins zyn
 connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins zynq_top_0/xu_s_axi_aresetn]
 connect_bd_net [get_bd_pins zynq_top_0/xu_irq] [get_bd_pins uart_irq_concat/In6]
 
+# --- MSCP port registers (mscp.vhd): axi_interconn_expansion/M04 -> zynq_top_0's
+# inferred mscp_s_axi AXI-Lite slave; same clock/reset; irq -> concat In7.
+# Software MSCP controller: the PL carries only IP/SA and the BR5 interrupt;
+# pdp11-hostd runs the UQSSP/MSCP protocol against the guest's memory. ---
+connect_bd_intf_net [get_bd_intf_pins axi_interconn_expansion/M04_AXI] [get_bd_intf_pins zynq_top_0/mscp_s_axi]
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0]     [get_bd_pins zynq_top_0/mscp_s_axi_aclk]
+connect_bd_net [get_bd_pins proc_sys_reset0/peripheral_aresetn] [get_bd_pins zynq_top_0/mscp_s_axi_aresetn]
+connect_bd_net [get_bd_pins zynq_top_0/mscp_irq] [get_bd_pins uart_irq_concat/In7]
+
 # --- AXI4 -> AXI3 protocol converter into S_AXI_HP0 (Zynq-7000 HP ports are
 # AXI3-only) ---
 set axi_protocol_convert_0 [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter axi_protocol_convert_0]
@@ -312,6 +322,11 @@ assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0
 set xu_seg [get_bd_addr_segs -of_objects [get_bd_intf_pins zynq_top_0/xu_s_axi]]
 assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
    $xu_seg -offset 0x43030000 -range 64K -force
+
+# MSCP port registers (mscp.vhd) at 0x43040000 - next free 64K slot
+set mscp_seg [get_bd_addr_segs -of_objects [get_bd_intf_pins zynq_top_0/mscp_s_axi]]
+assign_bd_address -target_address_space [get_bd_addr_spaces processing_system7_0/Data] \
+   $mscp_seg -offset 0x43040000 -range 64K -force
 
 validate_bd_design
 save_bd_design

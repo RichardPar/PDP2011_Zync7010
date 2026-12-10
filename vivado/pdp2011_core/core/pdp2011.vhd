@@ -584,6 +584,8 @@ component mmu is
       ubm_index : in std_logic_vector(4 downto 0) := "00000";
       ubm_data : out std_logic_vector(21 downto 0);
       ubm_enable : out std_logic;
+      ubm2_index : in std_logic_vector(4 downto 0) := "00000";
+      ubm2_data : out std_logic_vector(21 downto 0);
 
       psw : in std_logic_vector(15 downto 0);
       id : in std_logic;

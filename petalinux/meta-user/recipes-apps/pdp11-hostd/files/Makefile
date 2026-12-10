@@ -47,14 +47,19 @@ $(LIB): httpd.o
 xu_deuna.o: xu_deuna.c xu_deuna.h
 	$(CC) $(CFLAGS) -pthread -c -o $@ $<
 
-$(PROG): pdp11-hostd.c www_data.h httpd.h xu_deuna.h xu_deuna.o $(LIB)
-	$(CC) $(CFLAGS) $(LDFLAGS) -pthread -o $@ pdp11-hostd.c xu_deuna.o $(LIB)
+# The software MSCP disk controller (UQSSP port + MSCP command set), derived
+# from SIMH's pdp11_rq.c - see mscp.c.
+mscp.o: mscp.c mscp.h
+	$(CC) $(CFLAGS) -pthread -c -o $@ $<
+
+$(PROG): pdp11-hostd.c www_data.h httpd.h xu_deuna.h xu_deuna.o mscp.h mscp.o $(LIB)
+	$(CC) $(CFLAGS) $(LDFLAGS) -pthread -o $@ pdp11-hostd.c xu_deuna.o mscp.o $(LIB)
 
 install: $(PROG)
 	install -d $(DESTDIR)$(bindir)
 	install -m 0755 $(PROG) $(DESTDIR)$(bindir)/$(PROG)
 
 clean:
-	rm -f $(PROG) $(LIB) httpd.o xu_deuna.o www_data.h
+	rm -f $(PROG) $(LIB) httpd.o xu_deuna.o mscp.o www_data.h
 
 .PHONY: all install clean

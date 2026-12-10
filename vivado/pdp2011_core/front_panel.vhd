@@ -47,6 +47,7 @@ entity front_panel is
       dbg_dev_wr    : in std_logic;
       dbg_dma_wr    : in std_logic;
       dbg_dma_rh_wr : in std_logic;
+      dbg_mscp_act : in std_logic := '0';   -- MSCP (DU) activity toggle
 
       neo_dout : out std_logic;                              -- T11
 
@@ -80,6 +81,7 @@ architecture implementation of front_panel is
    constant c_cyan    : std_logic_vector(23 downto 0) := x"180018";
    constant c_white   : std_logic_vector(23 downto 0) := x"0c0c0c";
    constant c_magenta : std_logic_vector(23 downto 0) := x"001818";  -- RP06/RH11 DMA (vs RL02's amber)
+   constant c_mscp    : std_logic_vector(23 downto 0) := x"180000";  -- MSCP/DU activity (green)
 
    type panel_t is array(0 to 63) of std_logic_vector(23 downto 0);
 
@@ -164,6 +166,8 @@ architecture implementation of front_panel is
    signal neo_activity_devrd : std_logic := '0';
    signal neo_activity_devwr : std_logic := '0';
    signal neo_activity_dmawr : std_logic := '0';
+   signal neo_activity_mscp : std_logic := '0';
+   signal sync50_mscp : std_logic_vector(2 downto 0) := "000";
    signal neo_activity_dmawr_rh : std_logic := '0';   -- RH11/RP06 DMA, kept
                                                         -- separate from RL's
                                                         -- above so the panel
@@ -232,6 +236,7 @@ begin
          sync50_devwr <= sync50_devwr(1 downto 0) & dbg_dev_wr;
          sync50_dmawr <= sync50_dmawr(1 downto 0) & dbg_dma_wr;
          sync50_dmawr_rh <= sync50_dmawr_rh(1 downto 0) & dbg_dma_rh_wr;
+         sync50_mscp <= sync50_mscp(1 downto 0) & dbg_mscp_act;
          sync50_rst   <= sync50_rst(0) & cpureset;
 
          -- fast capture (continuous): last bus DATA (write else read), and the
@@ -254,6 +259,7 @@ begin
          if sync50_devwr(2) /= sync50_devwr(1) then neo_activity_devwr <= '1'; end if;
          if sync50_dmawr(2) /= sync50_dmawr(1) then neo_activity_dmawr <= '1'; end if;
          if sync50_dmawr_rh(2) /= sync50_dmawr_rh(1) then neo_activity_dmawr_rh <= '1'; end if;
+         if sync50_mscp(2) /= sync50_mscp(1) then neo_activity_mscp <= '1'; end if;
 
          if neo_period_tick = '1' then
             -- snapshot the register displays once per slow tick (calm refresh)
@@ -277,7 +283,11 @@ begin
             -- colour (arbitrary but deterministic - a real simultaneous
             -- RL+RH transfer is not possible on this core, RH being the
             -- newer/rarer path is the more useful one to surface).
-            if neo_activity_dmawr_rh = '1' then
+            -- MSCP (DU) activity in green; it has no PL DMA of its own (the
+            -- PS moves the data), so mscp.vhd supplies a per-command toggle
+            if neo_activity_mscp = '1' then
+               st_dma <= c_mscp;
+            elsif neo_activity_dmawr_rh = '1' then
                st_dma <= c_magenta;
             elsif neo_activity_dmawr = '1' then
                st_dma <= c_amber;
@@ -298,6 +308,7 @@ begin
             neo_activity_devwr <= '0';
             neo_activity_dmawr <= '0';
             neo_activity_dmawr_rh <= '0';
+            neo_activity_mscp <= '0';
 
             -- heartbeat: toggle every 2nd tick (0.5s) -> 1Hz blink
             if hb_phase = '1' then

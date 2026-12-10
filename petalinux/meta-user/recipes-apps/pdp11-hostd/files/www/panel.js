@@ -173,7 +173,7 @@ function updateDrive(bus, u) {
   let d = drives.get(key);
   if (!d) {
     const made = makeDrive(bus, u);
-    $(bus.name === 'RL' ? '#rl-drives' : '#rh-drives').appendChild(made.root);
+    $('#' + bus.name.toLowerCase() + '-drives').appendChild(made.root);
     d = made.d;
   }
 
@@ -213,7 +213,8 @@ function updateDrive(bus, u) {
   d.el.carriage.style.setProperty('--pos', frac.toFixed(4));
   d.el.cylmax.textContent = (bus.cyls - 1);
 
-  d.el.path.textContent = u.loaded ? u.path : '— no pack loaded —';
+  d.el.path.textContent = u.loaded ? u.path.replace(/^.*\//, '') : '— no pack loaded —';
+  d.el.path.title       = u.loaded ? u.path : '';
   d.el.size.textContent = u.loaded ? bytes(u.size) : '';
   d.el.cyl.textContent  = u.loaded ? cyl : '—';
   d.el.blk.textContent  = u.loaded ? oct(u.block) : '—';
@@ -337,7 +338,8 @@ function updateTape(u, offline) {
   t.prev = sig;
   t.seen = true;
 
-  t.el.path.textContent   = u.loaded ? u.path : '— no cartridge —';
+  t.el.path.textContent   = u.loaded ? u.path.replace(/^.*\//, '') : '— no cartridge —';
+  t.el.path.title         = u.loaded ? u.path : '';
   t.el.size.textContent   = u.loaded && u.size >= 0 ? bytes(u.size) : '';
   const fs = (u.filesystem && u.filesystem !== 'none') ? u.filesystem : null;
   t.el.fs.textContent     = u.loaded ? (fs || '—') : '—';
@@ -466,12 +468,10 @@ function updateNet(n) {
   const rack = $('#rack-net');
   const st = driverState(n);
   rack.classList.toggle('absent', !n.present);
-  lampSet(lampIn(document, 'net-online'), n.present);
   $('#net-stat').textContent = st.text;
 
   lampSet(lampIn(document, 'n-run'), st.run);
   lampSet(lampIn(document, 'n-carr'), n.present && !!n.if);
-  lampSet(lampIn(document, 'n-rings'), n.present && n.rings);
 
   if (netPrev) {
     const dtx = n.tx_frames - netPrev.tx_frames;
@@ -492,7 +492,6 @@ function updateNet(n) {
   $('#n-mac').textContent   = n.mac;
   $('#n-if').textContent    = n.if + (n.present ? '' : ' (idle)');
   $('#n-ip').textContent    = (n.ip && n.ip !== '0.0.0.0') ? n.ip : 'not learned yet';
-  $('#n-state').textContent = stateName(n.state) + (n.rings ? ' · rings up' : '');
 
   /* The address the port answers to, and where it came from. A DECnet node
      showing "ROM default" has not been programmed - that is the failure this
@@ -506,14 +505,6 @@ function updateNet(n) {
 
   $('#n-rxqmax').textContent = n.rxq_max;
 
-  const f = n.filter || {};
-  $('#n-fmode').textContent = f.narrow ? '— NARROWED (-B)' : '';
-  $('#n-fu').textContent = f.uni;
-  $('#n-fb').textContent = f.bcast;
-  $('#n-fm').textContent = f.mcast;
-  $('#n-du').textContent = f.drop_uni;
-  $('#n-db').textContent = f.drop_bcast;
-  $('#n-dm').textContent = f.drop_mcast;
   $('#n-txf').textContent   = n.tx_frames;
   $('#n-txb').textContent   = bytes(n.tx_bytes);
   $('#n-txr').textContent   = n.tx_pps.toFixed(1);
@@ -538,7 +529,8 @@ function render(s) {
   $('#hostline').textContent = s.host + ' — pid ' + s.pid;
 
   s.buses.forEach(bus => {
-    const rack = $(bus.name === 'RL' ? '#rack-rl' : '#rack-rh');
+    const rack = $('#rack-' + bus.name.toLowerCase());
+    if (!rack) return;               /* a bus this page has no rack for */
     rack.classList.toggle('absent', !bus.present);
     lampSet(lampIn(document, bus.name.toLowerCase() + '-online'), bus.present);
 

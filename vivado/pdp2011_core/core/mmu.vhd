@@ -97,6 +97,9 @@ entity mmu is
       ubm_index : in std_logic_vector(4 downto 0) := "00000";
       ubm_data : out std_logic_vector(21 downto 0);
       ubm_enable : out std_logic;
+-- second read-only tap, for mscp.vhd (software MSCP), same semantics
+      ubm2_index : in std_logic_vector(4 downto 0) := "00000";
+      ubm2_data : out std_logic_vector(21 downto 0);
 
       psw : in std_logic_vector(15 downto 0);
       id : in std_logic;
@@ -1170,7 +1173,7 @@ sr0out_debug <= sr0;
       end if;
    end process;
 
-   process(ubmraddr, ubmb0, ubmb1, ubmb2)
+   process(ubmraddr, ubmb0, ubmb1, ubmb2, ubm_index, ubm2_index)
    begin
       ubmo(0) <= '0';
       ubmo(7 downto 1) <= ubmb0(conv_integer(ubmraddr));
@@ -1181,6 +1184,11 @@ sr0out_debug <= sr0;
       ubm_data(7 downto 1) <= ubmb0(conv_integer(ubm_index));
       ubm_data(15 downto 8) <= ubmb1(conv_integer(ubm_index));
       ubm_data(21 downto 16) <= ubmb2(conv_integer(ubm_index));
+
+      ubm2_data(0) <= '0';
+      ubm2_data(7 downto 1) <= ubmb0(conv_integer(ubm2_index));
+      ubm2_data(15 downto 8) <= ubmb1(conv_integer(ubm2_index));
+      ubm2_data(21 downto 16) <= ubmb2(conv_integer(ubm2_index));
    end process;
 
    process(ppraddr, par1_00, par1_01, par1_11)

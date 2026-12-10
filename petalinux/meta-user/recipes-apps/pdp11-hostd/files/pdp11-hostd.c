@@ -92,6 +92,7 @@
 #include "httpd.h"
 #include "www_data.h"
 #include "xu_deuna.h"
+#include "mscp.h"
 
 #define RESET_PHYS   0x41200000UL    /* axi_gpio_reset: PDP-11-only reset GPIO */
 #define DISK_MAP_SIZE 0x1000
@@ -147,6 +148,8 @@ typedef struct {
    int    imgfd[MAX_UNITS];
    char  *imgpath[MAX_UNITS];
    int    imgro[MAX_UNITS];        /* image opened read-only -> WRITE PROT   */
+   unsigned gen[MAX_UNITS];        /* bumped on every load/unload, so the MSCP
+                                    * controller can tell a pack was changed  */
 
    /* Per-unit live counters for the panel. Written in serve_bus() while it
     * holds img_lock (which it already takes around the request's file I/O),
@@ -187,8 +190,25 @@ static bus_t g_rh = {
    /* RP06: 19 tracks x 22 sectors = 418 sectors/cylinder, 815 cylinders */
    .ctrl = "RH11", .model = "RP06", .sectors_per_cyl = 418, .cyls = 815,
 };
-static bus_t *g_buses[2] = { &g_rl, &g_rh };
-#define NBUSES 2
+/* DU: the MSCP disks. Not an sddisk bridge - there is no serving thread and
+ * no UIO for this bus here; mscp.c runs the controller and does its block
+ * I/O through hostd_du_io() below. Being a bus_t buys the REST API
+ * (/load?unit=du0&path=...), /status, the persistent config and the web
+ * panel for free. Panel geometry is the RA82's (mscp.c's default type). */
+static bus_t g_du = {
+   .name = "DU", .unit_prefix = "DU",
+   .phys_base = 0, .uio_name = "",
+   .buf_words = 256, .sector_bytes = 512, .max_units = MSCP_NUNITS,
+   .min_units = 1,
+   .unit_sectors = 0, .required = 0,
+   .ctrl = "UD33", .model = "RA82", .sectors_per_cyl = 855, .cyls = 1423,
+};
+static bus_t *g_buses[3] = { &g_rl, &g_rh, &g_du };
+
+/* DU write-back state (img_lock): see hostd_du_maybe_sync() */
+static volatile int du_dirty[MAX_UNITS];
+static volatile uint64_t du_last_write_ms, du_last_sync_ms;
+#define NBUSES 3
 
 /* The XU network port lives in xu_deuna.c now: the PL side carries only the
  * PCSR registers, and the ring walking / filtering / tap I/O it used to take
@@ -240,6 +260,7 @@ static void on_term(int sig)
     (void)sig;
     g_stop = 1;
     xu_stop();
+    mscp_stop();
 }
 
 /* pulse the PDP-11-only reset GPIO (axi_gpio_reset) via /dev/mem: 1 then 0.
@@ -386,7 +407,13 @@ static int load_image(bus_t *b, int unit, const char *path)
      * reset or power loss, corrupting the image; sector I/O is already
      * serialized one-at-a-time by img_lock, so the added latency is a single
      * write's worth, not a pipeline stall. */
-    nf = open(path, O_RDWR | O_SYNC);
+    /* DU (MSCP) images are NOT O_SYNC: its guest driver writes one block per
+     * command, and a synchronous 512-byte write to the SD card costs 10-100+
+     * ms, capping the disk at a few dozen blocks/s. They are fdatasync()ed
+     * instead when the controller goes idle, at least once a second under
+     * load, and on an MSCP FLUSH - see hostd_du_maybe_sync(). Worst case on a
+     * power loss is about a second of DU writes. */
+    nf = open(path, b == &g_du ? O_RDWR : (O_RDWR | O_SYNC));
     if (nf < 0) {
         /* An image we may only read is a write-protected pack, not a failed
          * mount - a real drive spins one up happily with WRITE PROT lit. The
@@ -397,15 +424,101 @@ static int load_image(bus_t *b, int unit, const char *path)
         ro = 1;
     }
     pthread_mutex_lock(&img_lock);
-    if (b->imgfd[unit] >= 0) close(b->imgfd[unit]);
+    if (b->imgfd[unit] >= 0) { fsync(b->imgfd[unit]); close(b->imgfd[unit]); }
+    if (b == &g_du) du_dirty[unit] = 0;
     free(b->imgpath[unit]);
     b->imgfd[unit]   = nf;
     b->imgro[unit]   = ro;
     b->imgpath[unit] = strdup(path);
+    b->gen[unit]++;
     pthread_mutex_unlock(&img_lock);
     if (ro) log_msg("%s%d: %s is read-only - mounted WRITE PROTECTED",
                     b->name, unit, path);
     return 0;
+}
+
+/* ---- block access for the MSCP controller (mscp.h) ---- */
+
+int hostd_du_flush(int unit)
+{
+    int u, rc = 0;
+    pthread_mutex_lock(&img_lock);
+    for (u = 0; u < g_du.max_units; u++) {
+        if (unit >= 0 && u != unit) continue;
+        if (du_dirty[u] && g_du.imgfd[u] >= 0) {
+            if (fdatasync(g_du.imgfd[u]) < 0) {
+                rc = -errno;
+                log_msg("DU%d: fdatasync failed: %s", u, strerror(errno));
+            }
+        }
+        du_dirty[u] = 0;
+    }
+    du_last_sync_ms = now_ms();
+    pthread_mutex_unlock(&img_lock);
+    return rc;
+}
+
+void hostd_du_maybe_sync(void)
+{
+    int u, any = 0;
+    uint64_t t = now_ms();
+    for (u = 0; u < g_du.max_units; u++) any |= du_dirty[u];
+    if (!any) return;
+    if (t - du_last_write_ms >= 200 || t - du_last_sync_ms >= 1000)
+        hostd_du_flush(-1);
+}
+
+long long hostd_du_info(int unit, int *ro, unsigned *gen)
+{
+    long long blocks = -1;
+    if (unit < 0 || unit >= g_du.max_units) { *ro = 0; *gen = 0; return -1; }
+    pthread_mutex_lock(&img_lock);
+    *gen = g_du.gen[unit];
+    *ro  = g_du.imgro[unit];
+    if (g_du.imgfd[unit] >= 0) {
+        off_t sz = lseek(g_du.imgfd[unit], 0, SEEK_END);
+        blocks = sz < 0 ? -1 : (long long)sz / 512;
+    }
+    pthread_mutex_unlock(&img_lock);
+    return blocks;
+}
+
+int hostd_du_io(int unit, int write, uint32_t lbn, void *buf, uint32_t nbytes)
+{
+    int fd, rc = 0;
+    ssize_t r;
+    off_t off = (off_t)lbn * 512;
+
+    if (unit < 0 || unit >= g_du.max_units) return -EINVAL;
+    pthread_mutex_lock(&img_lock);
+    fd = g_du.imgfd[unit];
+    if (fd < 0) rc = -ENOENT;
+    else {
+        r = write ? pwrite(fd, buf, nbytes, off) : pread(fd, buf, nbytes, off);
+        if (r < 0) rc = -errno;
+        else if ((uint32_t)r < nbytes) {
+            if (write) rc = -EIO;
+            else memset((uint8_t *)buf + r, 0, nbytes - (uint32_t)r);  /* short image */
+        }
+    }
+    if (rc == 0) {
+        if (write) {
+            g_du.u_writes[unit]++;
+            du_dirty[unit] = 1;
+            du_last_write_ms = now_ms();
+        } else g_du.u_reads[unit]++;
+    } else {
+        g_du.u_errors[unit]++;
+        g_du.u_err_ms[unit] = now_ms();
+    }
+    g_du.u_block[unit] = lbn;
+    g_du.u_last_ms[unit] = now_ms();
+    g_du.served++;
+    g_du.last_req_ms = now_ms();
+    pthread_mutex_unlock(&img_lock);
+    if (rc) log_msg("DU%d: %s lbn %u (%u bytes) failed: %s", unit,
+                    write ? "write" : "read", lbn, nbytes, strerror(-rc));
+    return rc;
 }
 
 /* load image `path` into bus `b` unit `unit`, via the REST API or the CLI
@@ -426,10 +539,12 @@ static int do_unload(bus_t *b, int unit)
     if (unit < 0 || unit >= b->max_units) return -EINVAL;
     pthread_mutex_lock(&img_lock);
     had = b->imgfd[unit] >= 0;
-    if (had) { close(b->imgfd[unit]); b->imgfd[unit] = -1; }
+    if (had) { fsync(b->imgfd[unit]); close(b->imgfd[unit]); b->imgfd[unit] = -1; }
+    if (b == &g_du) du_dirty[unit] = 0;
     free(b->imgpath[unit]);
     b->imgpath[unit] = NULL;
     b->imgro[unit]   = 0;
+    b->gen[unit]++;
     pthread_mutex_unlock(&img_lock);
     log_msg("API: unloaded %s%d%s", b->name, unit, had ? "" : " (was empty)");
     if (had) save_config();
@@ -594,6 +709,11 @@ static void build_status_json(char *b, size_t n)
         char netbuf[2048];   /* the object is long; truncation would emit malformed JSON */
         xu_status_json(netbuf, sizeof(netbuf));
         o += snprintf(b + o, n - o, ",\"NET\":{%s}", netbuf);
+    }
+    {
+        char mbuf[1024];
+        mscp_status_json(mbuf, sizeof(mbuf));
+        o += snprintf(b + o, n - o, ",\"MSCP\":{%s}", mbuf);
     }
     snprintf(b + o, n - o, "}\n");
 }
@@ -1547,7 +1667,8 @@ int main(int argc, char **argv)
     int rl_seed_n = 0;
     int have_config;
     int i;
-    pthread_t panel_tid, tu58_tid, rl_tid, rh_tid, xu_tid;
+    pthread_t panel_tid, tu58_tid, rl_tid, rh_tid, xu_tid, mscp_tid;
+    int mscp_thread_started = 0;
     int panel_thread_started = 0, tu58_thread_started = 0;
     int rh_thread_started = 0;
     int xu_thread_started = 0;
@@ -1572,7 +1693,12 @@ int main(int argc, char **argv)
         "              copy built into the binary (for iterating on the UI)\n"
         "  -T <port>   tu58fs control-API port to poll and proxy for the\n"
         "              TU58 tape panel (default 8081; 0 disables)\n"
-        "  -c <file>   persistent disk config (default /srv/pdp11/diskd.conf)\n";
+        "  -c <file>   persistent disk config (default /srv/pdp11/diskd.conf)\n"
+        "  -M <type>   drive type the MSCP DU units report: ra81, ra82\n"
+        "              (default), ra90, ra92, rd54. Capacity is always the\n"
+        "              image file size.\n"
+        "  -Q <us>     delay before each MSCP end packet (default 0) - for guest\n"
+        "              drivers that race a too-fast controller\n";
 
     for (i = 0; i < NBUSES; i++) {
         bus_t *b = g_buses[i];
@@ -1596,6 +1722,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) config_path = argv[++i];
         else if (strcmp(argv[i], "-R") == 0 && i + 1 < argc) rh_seed_img = argv[++i];
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) xu_ifname = argv[++i];
+        else if (strcmp(argv[i], "-X") == 0) mscp_set_trace(1);
+        else if (strcmp(argv[i], "-Q") == 0 && i + 1 < argc) mscp_set_resp_delay((unsigned)atoi(argv[++i]));
+        else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc) {
+            if (mscp_set_drive_type(argv[++i]) < 0) {
+                fprintf(stderr, "unknown MSCP drive type %s\n", argv[i]);
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stderr, "%s", usage);
             return 1;
@@ -1666,6 +1800,8 @@ int main(int argc, char **argv)
     setup_bus(&g_rh);       /* non-fatal: RP06 support just stays disabled this run */
     xu_setup(xu_ifname);    /* non-fatal: networking stays disabled this run
                              * (e.g. a have_xu_soft=0 bitstream) */
+    if (mscp_setup() == 0)  /* non-fatal: no DU disks on a have_mscp=0 bitstream */
+        g_du.present = 1;
 
     /* Web front panel + REST API (swap images at runtime). -p 0 disables
      * both. The panel thread only pushes when a browser is actually
@@ -1720,6 +1856,14 @@ int main(int argc, char **argv)
             xu_thread_started = 1;
     }
 
+    if (mscp_present()) {
+        if (pthread_create(&mscp_tid, NULL, mscp_thread, NULL) != 0)
+            log_msg("MSCP: pthread_create failed (%s) - DU disks disabled this run",
+                    strerror(errno));
+        else
+            mscp_thread_started = 1;
+    }
+
     ui_event("ok", "pdp11-hostd ready: %s %s, %s %s, XU network %s",
              g_rl.ctrl, g_rl.present ? "online" : "ABSENT",
              g_rh.ctrl, g_rh.present ? "online" : "absent",
@@ -1728,6 +1872,7 @@ int main(int argc, char **argv)
     pthread_join(rl_tid, NULL);
     if (rh_thread_started) pthread_join(rh_tid, NULL);
     if (xu_thread_started) pthread_join(xu_tid, NULL);
+    if (mscp_thread_started) pthread_join(mscp_tid, NULL);
     if (panel_thread_started) pthread_join(panel_tid, NULL);
     if (tu58_thread_started) pthread_join(tu58_tid, NULL);
     if (g_httpd) httpd_stop(g_httpd);

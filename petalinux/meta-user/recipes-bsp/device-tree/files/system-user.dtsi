@@ -156,3 +156,25 @@
 		};
 	};
 };
+
+/*
+ * MSCP port registers (mscp.vhd, AXI-Lite slave at 0x43040000) UIO node for
+ * pdp11-hostd's software MSCP controller (mscp.c). Same node-splitting
+ * requirement as rh_disk_uio/xu_uio above. The interrupts cell follows the
+ * same derivation that is confirmed correct for xu_uio: mscp_irq is
+ * uart_irq_concat/In7 -> IRQ_F2P[7] -> SPI 61+7 = 68, so 68-32 = 0x24.
+ * Verify against the generated pl.dtsi's &zynq_top_0 interrupts (the
+ * mscp_irq triplet) after the next PetaLinux build. pdp11-hostd also polls
+ * on a timer, so a wrong cell degrades latency rather than breaking it.
+ */
+/ {
+	amba_pl {
+		mscp_uio: mscp_uio@43040000 {
+			compatible = "generic-uio";
+			reg = <0x43040000 0x10000>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 0x24 4>;
+			linux,uio-name = "pdp11mscp";
+		};
+	};
+};
