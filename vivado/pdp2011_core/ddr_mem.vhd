@@ -49,11 +49,20 @@ entity ddr_mem is
    generic(
       ddr_base : std_logic_vector(31 downto 0) := x"1F800000";
 
-      -- minimum high/low hold, in aclk cycles, for the generated cpuclk when
-      -- no memory op is pending this bus cycle (keeps a clean, bounded-
-      -- frequency clock for the CPU's non-memory cycles; stretched further
-      -- automatically whenever a real AXI transaction is in flight)
-      min_half_cycles : integer := 4
+      -- minimum high / low time, in aclk cycles, of the generated cpuclk.
+      -- The low phase is min_low_cycles plus two more fixed states
+      -- (st_sample, st_rise), and is stretched further whenever a real AXI
+      -- transaction is in flight. The two are separate because they
+      -- budget different paths: the core clocks the CPU on the rising
+      -- edge but the MMU and the devices on the falling edge (nclk), so
+      -- min_high_cycles bounds CPU -> MMU/device paths and min_low_cycles
+      -- bounds MMU/device -> CPU paths and the address into st_sample.
+      --
+      -- KEEP IN STEP with vivado/scripts/pdp2011_timing.xdc, which
+      -- constrains cpuclk from these same two numbers - change one, change
+      -- the other, or the timing report means nothing.
+      min_high_cycles : integer := 4;
+      min_low_cycles  : integer := 4
    );
    port(
       -- PDP-11 memory bus (unibus.vhd side)
@@ -131,7 +140,7 @@ architecture implementation of ddr_mem is
    );
    signal state : state_type := st_idle;
 
-   signal half_cnt   : integer range 0 to min_half_cycles - 1 := 0;
+   signal half_cnt   : integer range 0 to 15 := 0;
    signal rstcnt     : integer range 0 to 63 := 63;
 
    signal cpuclk_i   : std_logic := '0';
@@ -217,7 +226,7 @@ begin
                      cpureset_i <= '0';
                      o_ready    <= '1';
                   end if;
-                  if half_cnt = min_half_cycles - 1 then
+                  if half_cnt = min_low_cycles - 1 then
                      state <= st_sample;
                   else
                      half_cnt <= half_cnt + 1;
@@ -322,7 +331,7 @@ begin
                   state    <= st_high;
 
                when st_high =>
-                  if half_cnt = min_half_cycles - 1 then
+                  if half_cnt = min_high_cycles - 1 then
                      cpuclk_i <= '0';
                      half_cnt <= 0;
                      -- one rising cpuclk edge just completed; count it down

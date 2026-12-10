@@ -546,7 +546,10 @@ begin
 
    mem : entity work.ddr_mem
       generic map(
-         ddr_base => x"1F800000"
+         ddr_base => x"1F800000",
+         -- cpuclk shape; KEEP IN STEP with scripts/pdp2011_timing.xdc
+         min_high_cycles => 3,
+         min_low_cycles  => 1
       )
       port map(
          addr          => addr,

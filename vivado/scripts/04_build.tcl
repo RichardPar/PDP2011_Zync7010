@@ -6,6 +6,15 @@ set deploy_dir [file normalize "$script_dir/../../deploy"]
 
 open_project [file join $proj_dir "pdp2011_zynq.xpr"]
 
+# projects created before pdp2011_timing.xdc existed don't have it yet -
+# add it here (implementation only, see 03_add_constraints.tcl)
+set timing_xdc [file normalize [file join $script_dir "pdp2011_timing.xdc"]]
+if {[llength [get_files -quiet $timing_xdc]] == 0} {
+   add_files -fileset constrs_1 -norecurse $timing_xdc
+}
+set_property USED_IN_SYNTHESIS false [get_files $timing_xdc]
+set_property USED_IN_IMPLEMENTATION true [get_files $timing_xdc]
+
 catch {reset_run synth_1}
 catch {reset_run impl_1}
 
